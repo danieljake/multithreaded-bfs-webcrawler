@@ -1,0 +1,21 @@
+[package]
+name = "bfs-webcrawler"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance BFS webcrawler implemented in Rust"
+license = "MIT"
+authors = ["danieljake"]
+
+[dependencies]
+clap = { version = "4.5.20", features = ["derive"] }
+crossbeam-channel = "0.5.14"
+crossbeam-utils = "0.8.20"
+dashmap = "5.5.3"
+num_cpus = "1.16.0"
+reqwest = { version = "0.12.9", default-features = false, features = ["blocking", "rustls-tls", "http2"] }
+scraper = "0.22.0"
+url = "2.5.4"
+once_cell = "1.20.2"
+
+[dev-dependencies]
+httpmock = "0.7.0"
