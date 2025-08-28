@@ -1,6 +1,6 @@
-use bfs_webcrawler::{InMemoryURLRepository, CrawlDepth, CrawlRequest};
-use std::thread;
+use bfs_webcrawler::{CrawlDepth, CrawlRequest, InMemoryURLRepository};
 use std::sync::Arc;
+use std::thread;
 
 #[test]
 fn repo_new_queue_is_empty() {
@@ -26,13 +26,19 @@ fn repo_mark_and_check_visited() {
 #[test]
 fn repo_queue_add_and_dedup() {
     let repo = InMemoryURLRepository::new();
-    assert!(repo.add_to_queue(CrawlRequest::new("https://example.com", CrawlDepth::Depth0).unwrap()));
-    assert!(!repo.add_to_queue(CrawlRequest::new("https://example.com", CrawlDepth::Depth0).unwrap()));
+    assert!(
+        repo.add_to_queue(CrawlRequest::new("https://example.com", CrawlDepth::Depth0).unwrap())
+    );
+    assert!(
+        !repo.add_to_queue(CrawlRequest::new("https://example.com", CrawlDepth::Depth0).unwrap())
+    );
 
     let request = repo.get_next_request();
     assert!(request.is_some());
 
-    assert!(repo.add_to_queue(CrawlRequest::new("https://example.com", CrawlDepth::Depth0).unwrap()) == false);
+    assert!(
+        !repo.add_to_queue(CrawlRequest::new("https://example.com", CrawlDepth::Depth0).unwrap())
+    );
     assert_eq!(repo.get_next_request(), None);
 }
 

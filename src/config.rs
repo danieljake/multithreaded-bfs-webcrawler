@@ -130,3 +130,64 @@ impl Default for CrawlerConfigBuilder {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_duration_aliases() {
+        assert_eq!(RateLimit::OnePerSecond.delay_millis(), 1_000);
+        assert_eq!(RateLimit::TwoPerSecond.delay_millis(), 500);
+        assert_eq!(RateLimit::FivePerSecond.delay_millis(), 200);
+        assert_eq!(RateLimit::TenPerSecond.delay_millis(), 100);
+        assert_eq!(RateLimit::Custom(123).delay_millis(), 123);
+        assert_eq!(RateLimit::Unlimited.delay_millis(), -1);
+    }
+
+    #[test]
+    fn rate_limit_from_delay_handles_custom_and_unlimited() {
+        assert_eq!(RateLimit::from_delay_millis(0), RateLimit::Unlimited);
+        assert_eq!(RateLimit::from_delay_millis(1_000), RateLimit::OnePerSecond);
+        assert_eq!(RateLimit::from_delay_millis(500), RateLimit::TwoPerSecond);
+        assert_eq!(RateLimit::from_delay_millis(200), RateLimit::FivePerSecond);
+        assert_eq!(RateLimit::from_delay_millis(100), RateLimit::TenPerSecond);
+        assert_eq!(RateLimit::from_delay_millis(333), RateLimit::Custom(333));
+    }
+
+    #[test]
+    fn builder_configures_custom_values() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth5)
+            .worker_count(8)
+            .rate_limit(RateLimit::TenPerSecond)
+            .build()
+            .unwrap();
+
+        assert_eq!(config.max_depth(), CrawlDepth::Depth5);
+        assert_eq!(config.worker_count(), 8);
+        assert_eq!(config.rate_limit(), RateLimit::TenPerSecond);
+    }
+
+    #[test]
+    fn config_rejects_empty_start_url() {
+        assert!(CrawlerConfig::builder().start_url("").build().is_err());
+    }
+
+    #[test]
+    fn rate_limit_accessors_are_covered() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth2)
+            .rate_limit(RateLimit::TwoPerSecond)
+            .build()
+            .unwrap();
+
+        assert_eq!(config.delay_between_requests(), 500);
+        assert_eq!(config.rate_limit(), RateLimit::TwoPerSecond);
+        assert_eq!(config.max_depth(), CrawlDepth::Depth2);
+        assert!(!RateLimit::TwoPerSecond.is_unlimited());
+        assert!(RateLimit::Unlimited.is_unlimited());
+    }
+}

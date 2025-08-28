@@ -1,4 +1,4 @@
-use crate::{CrawlerConfig, CrawlDepth, CrawlRequest, InMemoryURLRepository};
+use crate::{CrawlDepth, CrawlRequest, CrawlerConfig, InMemoryURLRepository};
 use crossbeam_utils::CachePadded;
 use dashmap::DashMap;
 use reqwest::blocking::Client;
@@ -46,6 +46,12 @@ impl MonotonicClock {
     }
 }
 
+impl Default for MonotonicClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TimeSource for MonotonicClock {
     fn now_nanos(&self) -> u64 {
         self.started_at.elapsed().as_nanos() as u64
@@ -81,9 +87,8 @@ impl Default for HttpFetcher {
 
 impl HttpFetcher {
     fn resolve_links(&self, base_url: &str, body: &str) -> HashSet<String> {
-        static ANCHOR_SELECTOR: once_cell::sync::Lazy<Selector> = once_cell::sync::Lazy::new(|| {
-            Selector::parse("a[href]").expect("selector is valid")
-        });
+        static ANCHOR_SELECTOR: once_cell::sync::Lazy<Selector> =
+            once_cell::sync::Lazy::new(|| Selector::parse("a").expect("selector is valid"));
 
         let mut links = HashSet::new();
         let root = match Url::parse(base_url) {
@@ -93,13 +98,11 @@ impl HttpFetcher {
         let parsed_document = Html::parse_document(body);
 
         for anchor in parsed_document.select(&ANCHOR_SELECTOR) {
-            let href = match anchor.value().attr("href") {
-                Some(link) => link,
-                None => continue,
-            };
-
-            if let Ok(abs) = root.join(href) {
-                links.insert(abs.to_string());
+            let href = anchor.value().attr("href");
+            if let Some(href) = href {
+                if let Ok(abs) = root.join(href) {
+                    links.insert(abs.to_string());
+                }
             }
         }
 
@@ -109,15 +112,15 @@ impl HttpFetcher {
 
 impl LinkFetcher for HttpFetcher {
     fn fetch_and_parse_links(&self, url: &str) -> HashSet<String> {
-        let response = match self.client.get(url).send() {
-            Ok(resp) => match resp.text() {
-                Ok(body) => self.resolve_links(url, &body),
-                Err(_) => HashSet::new(),
-            },
-            Err(_) => HashSet::new(),
-        };
+        let body = self
+            .client
+            .get(url)
+            .send()
+            .ok()
+            .and_then(|resp| resp.text().ok())
+            .unwrap_or_default();
 
-        response
+        self.resolve_links(url, &body)
     }
 }
 
@@ -237,7 +240,11 @@ impl WebCrawler {
         self.enforce_rate_limit(&request.url);
         self.repository.mark_visited(&request.url);
 
-        println!("Visited: {} (depth: {})", request.url, request.depth.value());
+        println!(
+            "Visited: {} (depth: {})",
+            request.url,
+            request.depth.value()
+        );
 
         let links = self.fetcher.fetch_and_parse_links(&request.url);
         println!("Links found at {}:", request.url);
@@ -254,8 +261,8 @@ impl WebCrawler {
             .into_iter()
             .filter(|link| self.is_valid_link(link))
             .for_each(|link| {
-                let request = CrawlRequest::new(link, next_depth)
-                    .expect("url is expected to be non-empty");
+                let request =
+                    CrawlRequest::new(link, next_depth).expect("url is expected to be non-empty");
                 self.repository.add_to_queue(request);
             });
     }
@@ -275,7 +282,8 @@ impl WebCrawler {
             return false;
         }
 
-        uri.host_str().is_some_and(|host| host == self.domain.as_str())
+        uri.host_str()
+            .is_some_and(|host| host == self.domain.as_str())
     }
 
     fn enforce_rate_limit(&self, url: &str) {
@@ -283,7 +291,10 @@ impl WebCrawler {
             return;
         }
 
-        let host = match Url::parse(url).ok().and_then(|uri| uri.host_str().map(ToString::to_string)) {
+        let host = match Url::parse(url)
+            .ok()
+            .and_then(|uri| uri.host_str().map(ToString::to_string))
+        {
             Some(host) => host,
             None => return,
         };
@@ -299,10 +310,10 @@ impl WebCrawler {
         let required_nanos = if self.config.delay_between_requests() <= 0 {
             return;
         } else {
-            Duration::from_millis(self.config.delay_between_requests() as u64)
-                .as_nanos() as u64
+            Duration::from_millis(self.config.delay_between_requests() as u64).as_nanos() as u64
         };
 
+        let mut now = self.time_source.now_nanos().max(1);
         loop {
             let current = self
                 .last_request_time
@@ -310,25 +321,21 @@ impl WebCrawler {
                 .or_insert_with(|| CachePadded::new(AtomicU64::new(0)));
 
             let previous = current.load(Ordering::Acquire);
-            let now = self.time_source.now_nanos();
-
             if previous == 0 {
-                if current.compare_exchange(previous, now.max(1), Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                    return;
-                }
-                continue;
+                current.store(now, Ordering::Release);
+                return;
             }
 
             let elapsed = now.saturating_sub(previous);
-            if elapsed >= required_nanos {
-                if current.compare_exchange(previous, now.max(1), Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                    return;
-                }
+            if elapsed < required_nanos {
+                let wait_nanos = required_nanos - elapsed;
+                self.time_source.park_nanos(wait_nanos);
+                now = self.time_source.now_nanos().max(1);
                 continue;
             }
 
-            let wait_nanos = required_nanos - elapsed;
-            self.time_source.park_nanos(wait_nanos);
+            current.store(now, Ordering::Release);
+            return;
         }
     }
 
@@ -338,5 +345,760 @@ impl WebCrawler {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CrawlDepth, RateLimit};
+    use std::collections::HashSet;
+    #[cfg(feature = "local-http-tests")]
+    use std::io::{Read, Write};
+    #[cfg(feature = "local-http-tests")]
+    use std::net::TcpListener;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    #[derive(Default)]
+    struct TestClock {
+        now: AtomicU64,
+        parks: AtomicU64,
+    }
+
+    impl TimeSource for TestClock {
+        fn now_nanos(&self) -> u64 {
+            self.now.fetch_add(1_000, Ordering::AcqRel)
+        }
+
+        fn park_nanos(&self, nanos: u64) {
+            self.parks.fetch_add(1, Ordering::AcqRel);
+            self.now.fetch_add(nanos, Ordering::AcqRel);
+        }
+    }
+
+    impl TestClock {
+        fn park_count(&self) -> u64 {
+            self.parks.load(Ordering::Acquire)
+        }
+    }
+
+    #[cfg(feature = "local-http-tests")]
+    fn spawn_http_server(body: Vec<u8>, content_type: String) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request_buffer = [0u8; 1024];
+                let _ = stream.read(&mut request_buffer);
+
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+
+        (format!("http://{address}"), handle)
+    }
+
+    #[derive(Clone)]
+    struct PanicFetcher;
+
+    impl LinkFetcher for PanicFetcher {
+        fn fetch_and_parse_links(&self, _url: &str) -> HashSet<String> {
+            panic!("intentional panic in test fetcher")
+        }
+    }
+
+    #[test]
+    fn crawler_error_display_messages_are_intentional() {
+        let invalid = CrawlerError::InvalidStartUrl("bad-url".to_string());
+        assert_eq!(format!("{}", invalid), "Invalid start URL: bad-url");
+
+        let spawn = CrawlerError::ThreadSpawn(io::Error::other("bang"));
+        assert_eq!(format!("{}", spawn), "Failed to spawn worker: bang");
+    }
+
+    #[test]
+    fn monotonic_clock_park_advances_state() {
+        let clock = MonotonicClock::new();
+        let before = clock.now_nanos();
+        clock.park_nanos(500_000);
+        let after = clock.now_nanos();
+        assert!(after > before);
+    }
+
+    #[test]
+    fn monotonic_clock_default_delegates_to_new() {
+        let clock = MonotonicClock::default();
+        let after = clock.now_nanos();
+        assert!(clock.now_nanos() >= after);
+    }
+
+    #[test]
+    fn http_fetcher_resolves_links_with_invalid_root_and_relative_urls() {
+        let fetcher = HttpFetcher::default();
+        let links = fetcher.resolve_links(
+            "https://example.com/path/",
+            "<a href=\"/one\">one</a><a href=\"child\">child</a>",
+        );
+        assert!(links.contains("https://example.com/one"));
+        assert!(links.contains("https://example.com/path/child"));
+        assert_eq!(links.len(), 2);
+
+        assert!(fetcher
+            .resolve_links("not-a-url", "<a href=\"/one\">one</a>")
+            .is_empty());
+    }
+
+    #[test]
+    fn fetcher_handles_broken_url_without_panic() {
+        let fetcher = HttpFetcher::default();
+        assert!(fetcher.fetch_and_parse_links("not-a-url").is_empty());
+    }
+
+    #[cfg(feature = "local-http-tests")]
+    #[test]
+    fn fetcher_fetch_and_parse_links_with_valid_html_body() {
+        let (url, handle) = spawn_http_server(
+            b"<a href=\"/one\">ok</a><a>missing</a>".to_vec(),
+            "text/html; charset=utf-8".to_string(),
+        );
+        let fetcher = HttpFetcher::default();
+        let links = fetcher.fetch_and_parse_links(&url);
+        handle.join().unwrap();
+
+        assert!(links.contains(&format!("{url}/one")));
+        assert!(!links.contains("missing"));
+    }
+
+    #[cfg(feature = "local-http-tests")]
+    #[test]
+    fn fetcher_fetch_and_parse_links_with_invalid_utf8_body() {
+        let (url, handle) = spawn_http_server(
+            vec![0xFF, 0xFE, 0xFD],
+            "application/octet-stream".to_string(),
+        );
+        let fetcher = HttpFetcher::default();
+        let links = fetcher.fetch_and_parse_links(&url);
+        handle.join().unwrap();
+
+        assert!(links.is_empty());
+    }
+
+    #[test]
+    fn http_fetcher_fetch_and_parse_links_with_empty_and_no_href_attributes() {
+        let fetcher = HttpFetcher::default();
+        let html = "<a href=\"/one\">ok</a><a>no-href</a>";
+        let links = fetcher.resolve_links("https://example.com", html);
+        assert!(links.contains("https://example.com/one"));
+        assert_eq!(links.len(), 1);
+    }
+
+    #[test]
+    fn crawler_new_path_is_usable() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth1)
+            .worker_count(1)
+            .rate_limit(RateLimit::Unlimited)
+            .build()
+            .unwrap();
+
+        let crawler = WebCrawler::new(config);
+        assert!(crawler.is_ok());
+    }
+
+    #[test]
+    fn crawler_starts_and_processes_root_request() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth1)
+            .worker_count(1)
+            .rate_limit(RateLimit::Unlimited)
+            .build()
+            .unwrap();
+
+        let repo = Arc::new(InMemoryURLRepository::new());
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::clone(&repo),
+            Arc::new(TestFetcher {
+                links: HashSet::new(),
+            }),
+            Arc::new(TestClock::default()),
+        )
+        .unwrap();
+
+        crawler.start().unwrap();
+
+        let visited = crawler.visited_urls();
+        assert_eq!(visited, vec!["https://example.com".to_string()]);
+        assert_eq!(repo.get_active_workers(), 0);
+        assert_eq!(repo.get_next_request(), None);
+    }
+
+    #[test]
+    fn crawler_skips_requests_that_are_already_visited() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth1)
+            .worker_count(1)
+            .rate_limit(RateLimit::Unlimited)
+            .build()
+            .unwrap();
+
+        let repo = Arc::new(InMemoryURLRepository::new());
+        repo.mark_visited("https://example.com");
+
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::clone(&repo),
+            Arc::new(TestFetcher {
+                links: HashSet::new(),
+            }),
+            Arc::new(TestClock::default()),
+        )
+        .unwrap();
+
+        crawler.start().unwrap();
+
+        assert!(repo
+            .visited_urls_snapshot()
+            .contains(&"https://example.com".to_string()));
+        assert!(repo.get_next_request().is_none());
+    }
+
+    #[test]
+    fn crawler_handles_and_prints_discovered_links() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth1)
+            .worker_count(1)
+            .rate_limit(RateLimit::Unlimited)
+            .build()
+            .unwrap();
+
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::new(InMemoryURLRepository::new()),
+            Arc::new(TestFetcher {
+                links: HashSet::from([
+                    "https://example.com/one".to_string(),
+                    "https://example.com/one".to_string(),
+                    "mailto:x@example.com".to_string(),
+                ]),
+            }),
+            Arc::new(TestClock::default()),
+        )
+        .unwrap();
+
+        crawler.start().unwrap();
+        let visited = crawler.visited_urls();
+        assert!(visited.contains(&"https://example.com".to_string()));
+    }
+
+    #[test]
+    fn crawler_continue_loop_while_other_worker_is_active() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth1)
+            .worker_count(2)
+            .rate_limit(RateLimit::Unlimited)
+            .build()
+            .unwrap();
+
+        let repo = Arc::new(InMemoryURLRepository::new());
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::clone(&repo),
+            Arc::new(SleepingFetcher),
+            Arc::new(TestClock::default()),
+        )
+        .unwrap();
+
+        crawler.start().unwrap();
+
+        assert!(repo
+            .visited_urls_snapshot()
+            .contains(&"https://example.com".to_string()));
+    }
+
+    #[test]
+    fn crawler_rate_limit_skips_when_unlimited() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth0)
+            .worker_count(1)
+            .rate_limit(RateLimit::Unlimited)
+            .build()
+            .unwrap();
+
+        let clock = Arc::new(TestClock::default());
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::new(InMemoryURLRepository::new()),
+            Arc::new(TestFetcher {
+                links: HashSet::new(),
+            }),
+            clock.clone(),
+        )
+        .unwrap();
+
+        crawler.enforce_rate_limit("https://example.com");
+        crawler.enforce_rate_limit("https://example.com");
+        assert_eq!(clock.park_count(), 0);
+    }
+
+    #[test]
+    fn crawler_enforce_rate_limit_ignores_invalid_host() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth1)
+            .worker_count(1)
+            .rate_limit(RateLimit::OnePerSecond)
+            .build()
+            .unwrap();
+
+        let clock = Arc::new(TestClock::default());
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::new(InMemoryURLRepository::new()),
+            Arc::new(TestFetcher {
+                links: HashSet::new(),
+            }),
+            clock.clone(),
+        )
+        .unwrap();
+
+        crawler.enforce_rate_limit("mailto:x@example.com");
+        assert_eq!(clock.park_count(), 0);
+    }
+
+    #[test]
+    fn crawler_rate_limit_skips_delay_if_zero_or_negative() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth1)
+            .worker_count(1)
+            .rate_limit(RateLimit::Custom(0))
+            .build()
+            .unwrap();
+
+        let clock = Arc::new(TestClock::default());
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::new(InMemoryURLRepository::new()),
+            Arc::new(TestFetcher {
+                links: HashSet::new(),
+            }),
+            clock.clone(),
+        )
+        .unwrap();
+
+        crawler.enforce_rate_limit("https://example.com");
+        assert_eq!(clock.park_count(), 0);
+    }
+
+    #[test]
+    fn crawler_enforce_rate_limit_waits_for_host_interval() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth1)
+            .worker_count(1)
+            .rate_limit(RateLimit::FivePerSecond)
+            .build()
+            .unwrap();
+
+        let clock = Arc::new(TestClock::default());
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::new(InMemoryURLRepository::new()),
+            Arc::new(TestFetcher {
+                links: HashSet::new(),
+            }),
+            clock.clone(),
+        )
+        .unwrap();
+
+        crawler.enforce_rate_limit_for_host("example.com");
+        crawler.enforce_rate_limit_for_host("example.com");
+        assert!(clock.park_count() > 0);
+    }
+
+    #[test]
+    fn crawler_is_valid_link_covers_variants() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth1)
+            .worker_count(1)
+            .rate_limit(RateLimit::Unlimited)
+            .build()
+            .unwrap();
+
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::new(InMemoryURLRepository::new()),
+            Arc::new(TestFetcher {
+                links: HashSet::new(),
+            }),
+            Arc::new(TestClock::default()),
+        )
+        .unwrap();
+
+        assert!(!crawler.is_valid_link("mailto:test@example.com"));
+        assert!(!crawler.is_valid_link("http://other.com/path"));
+        assert!(!crawler.is_valid_link("not-a-url"));
+        assert!(!crawler.is_valid_link("ftp://example.com/path"));
+        assert!(crawler.is_valid_link("https://example.com/path"));
+    }
+
+    #[test]
+    fn crawler_with_components_rejects_non_hosted_start_url() {
+        let config = CrawlerConfig::builder()
+            .start_url("mailto:not-a-host")
+            .max_depth(CrawlDepth::Depth1)
+            .worker_count(1)
+            .build()
+            .unwrap();
+
+        let error = WebCrawler::with_components(
+            config,
+            Arc::new(InMemoryURLRepository::new()),
+            Arc::new(TestFetcher {
+                links: HashSet::new(),
+            }),
+            Arc::new(TestClock::default()),
+        );
+
+        assert!(
+            error.is_err(),
+            "expected with_components to fail for URL without host"
+        );
+        let error = error
+            .err()
+            .expect("expected with_components to fail for URL without host");
+
+        assert!(matches!(error, CrawlerError::InvalidStartUrl(_)));
+    }
+
+    #[test]
+    fn crawler_with_components_match_ok_arm_covers_panic_path() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth1)
+            .worker_count(1)
+            .build()
+            .unwrap();
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let _crawler = WebCrawler::with_components(
+                config,
+                Arc::new(InMemoryURLRepository::new()),
+                Arc::new(TestFetcher {
+                    links: HashSet::new(),
+                }),
+                Arc::new(TestClock::default()),
+            )
+            .unwrap();
+            panic!("expected panic to be captured");
+        }));
+
+        assert!(outcome.is_err());
+    }
+
+    #[test]
+    fn crawler_crawl_loop_waits_when_queue_empty_and_active_workers_exist() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth0)
+            .worker_count(1)
+            .build()
+            .unwrap();
+
+        let repo = Arc::new(InMemoryURLRepository::new());
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::clone(&repo),
+            Arc::new(TestFetcher {
+                links: HashSet::new(),
+            }),
+            Arc::new(TestClock::default()),
+        )
+        .unwrap();
+
+        let _active_token = repo.acquire_work_token();
+        let handle = {
+            let crawler = Arc::clone(&crawler);
+            thread::spawn(move || {
+                crawler.crawl_loop();
+            })
+        };
+
+        thread::sleep(std::time::Duration::from_millis(50));
+        crawler.cancel();
+        handle.join().expect("crawl loop thread should terminate");
+
+        assert!(repo
+            .visited_urls_snapshot()
+            .contains(&"https://example.com".to_string()));
+    }
+
+    #[test]
+    fn crawler_with_components_adds_root_to_queue() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth0)
+            .worker_count(1)
+            .build()
+            .unwrap();
+
+        let repo = Arc::new(InMemoryURLRepository::new());
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::clone(&repo),
+            Arc::new(TestFetcher {
+                links: HashSet::new(),
+            }),
+            Arc::new(TestClock::default()),
+        )
+        .unwrap();
+
+        assert!(!repo.is_empty());
+        let request = repo
+            .get_next_request()
+            .expect("root request should be queued");
+        assert_eq!(request.url, "https://example.com");
+
+        // Start with no matching host links and no queue work should return after root dequeue.
+        crawler.cancel();
+        assert!(crawler.start().is_ok());
+    }
+
+    #[test]
+    fn crawler_crawl_loop_skips_already_visited_request() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth1)
+            .worker_count(1)
+            .rate_limit(RateLimit::Unlimited)
+            .build()
+            .unwrap();
+
+        let repo = Arc::new(InMemoryURLRepository::new());
+        repo.add_to_queue(
+            CrawlRequest::new("https://example.com/skip", CrawlDepth::Depth2).unwrap(),
+        )
+        .then_some(())
+        .expect("queueing should succeed once");
+
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::clone(&repo),
+            Arc::new(TestFetcher {
+                links: HashSet::new(),
+            }),
+            Arc::new(TestClock::default()),
+        )
+        .unwrap();
+
+        crawler.crawl_loop();
+
+        assert_eq!(repo.get_next_request(), None);
+        assert_eq!(repo.get_active_workers(), 0);
+        assert!(repo.get_next_request().is_none());
+    }
+
+    #[test]
+    fn crawler_should_process_respects_visited_and_depth() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth1)
+            .worker_count(1)
+            .build()
+            .unwrap();
+
+        let repo = Arc::new(InMemoryURLRepository::new());
+        repo.mark_visited("https://example.com/v1");
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::clone(&repo),
+            Arc::new(TestFetcher {
+                links: HashSet::new(),
+            }),
+            Arc::new(TestClock::default()),
+        )
+        .unwrap();
+
+        assert!(!crawler.should_process(
+            &CrawlRequest::new("https://example.com/v1", CrawlDepth::Depth0).unwrap()
+        ));
+        assert!(crawler.should_process(
+            &CrawlRequest::new("https://example.com/v2", CrawlDepth::Depth1).unwrap()
+        ));
+        assert!(!crawler.should_process(
+            &CrawlRequest::new("https://example.com/v3", CrawlDepth::Depth2).unwrap()
+        ));
+    }
+
+    #[test]
+    fn crawler_filters_non_matching_host_and_duplicates_when_enqueuing() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth1)
+            .worker_count(1)
+            .build()
+            .unwrap();
+
+        let repo = Arc::new(InMemoryURLRepository::new());
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::clone(&repo),
+            Arc::new(TestFetcher {
+                links: HashSet::new(),
+            }),
+            Arc::new(TestClock::default()),
+        )
+        .unwrap();
+
+        let links = HashSet::from([
+            "https://example.com/one".to_string(),
+            "https://example.com/one".to_string(),
+            "https://other.com/x".to_string(),
+        ]);
+        crawler.enqueue_next(links, CrawlDepth::Depth1);
+
+        let mut count = 0usize;
+        while repo.get_next_request().is_some() {
+            count += 1;
+        }
+
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn crawler_respects_cancellation_without_processing() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth1)
+            .worker_count(4)
+            .build()
+            .unwrap();
+
+        let repo = Arc::new(InMemoryURLRepository::new());
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::clone(&repo),
+            Arc::new(TestFetcher {
+                links: HashSet::from([String::from("https://example.com/other")]),
+            }),
+            Arc::new(TestClock::default()),
+        )
+        .unwrap();
+
+        crawler.cancel();
+        crawler.start().unwrap();
+        assert!(repo.visited_urls_snapshot().is_empty());
+    }
+
+    #[derive(Clone)]
+    struct TestFetcher {
+        links: HashSet<String>,
+    }
+
+    impl LinkFetcher for TestFetcher {
+        fn fetch_and_parse_links(&self, _url: &str) -> HashSet<String> {
+            self.links.clone()
+        }
+    }
+
+    #[test]
+    fn start_returns_error_when_a_worker_panics() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth0)
+            .worker_count(1)
+            .rate_limit(RateLimit::Unlimited)
+            .build()
+            .unwrap();
+
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::new(InMemoryURLRepository::new()),
+            Arc::new(PanicFetcher),
+            Arc::new(TestClock::default()),
+        )
+        .unwrap();
+
+        let result = crawler.start();
+        assert!(matches!(result.unwrap_err(), CrawlerError::ThreadSpawn(_)));
+    }
+
+    #[derive(Clone)]
+    struct SleepingFetcher;
+
+    impl LinkFetcher for SleepingFetcher {
+        fn fetch_and_parse_links(&self, _url: &str) -> HashSet<String> {
+            thread::sleep(std::time::Duration::from_millis(300));
+            HashSet::new()
+        }
+    }
+
+    #[test]
+    fn cancel_stops_the_crawl_before_work() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth0)
+            .worker_count(2)
+            .build()
+            .unwrap();
+
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::new(InMemoryURLRepository::new()),
+            Arc::new(TestFetcher {
+                links: HashSet::new(),
+            }),
+            Arc::new(TestClock::default()),
+        )
+        .unwrap();
+
+        crawler.cancel();
+        assert!(crawler.start().is_ok());
+    }
+
+    #[test]
+    fn crawler_next_depth_for_reaches_cap() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .max_depth(CrawlDepth::Depth5)
+            .worker_count(1)
+            .rate_limit(RateLimit::Unlimited)
+            .build()
+            .unwrap();
+        let crawler = WebCrawler::with_components(
+            config,
+            Arc::new(InMemoryURLRepository::new()),
+            Arc::new(TestFetcher {
+                links: HashSet::new(),
+            }),
+            Arc::new(TestClock::default()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            crawler.next_depth_for(&CrawlDepth::Depth4),
+            CrawlDepth::Depth5
+        );
+        assert_eq!(
+            crawler.next_depth_for(&CrawlDepth::Depth5),
+            CrawlDepth::Depth5
+        );
     }
 }

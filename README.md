@@ -19,23 +19,34 @@
 
 ```mermaid
 flowchart TD
-  Start[CLI starts crawler]
-  Start --> Cfg[Build CrawlerConfig]
-  Cfg --> Seed[Seed request enqueued]
-  Seed --> Spawn[Spawn worker threads]
-  Spawn --> Poll[Worker loop: poll request queue]
-  Poll -->|no request| Check{Queue empty?}
-  Check -->|yes| Active{Any active workers?}
-  Active -->|no| Stop[Terminate crawling]
-  Active -->|yes| Poll
-  Poll -->|request| DepthCheck[Check depth + dedupe + domain]
-  DepthCheck -->|skip| Poll
-  DepthCheck -->|process| Token[Acquire work token]
-  Token --> Rate[Enforce per-host rate limit]
-  Rate --> Fetch[Fetch page and parse links]
-  Fetch --> Filter[Normalize + same-host filtering]
-  Filter --> Enqueue[Enqueue depth+1 links]
-  Enqueue --> Poll
+  subgraph Inbound[CLI and Runtime]
+    S0([bfs-webcrawler CLI]) -->|parse + validate| CFG[Build CrawlerConfig]
+  end
+
+  subgraph Orchestrator[Crawler Core]
+    CFG --> S1[Enqueue root URL]
+    S1 --> S2[Spawn worker pool]
+    S2 --> L0[Worker loop waits on queue]
+  end
+
+  subgraph Workers[Worker Loop]
+    L0 -->|timeout / no work| W0{No queue item}
+    W0 -->|yes| W1{Active workers still running?}
+    W1 -->|yes| L0
+    W1 -->|no| W2[Shutdown signal]
+
+    W0 -->|no| W3[Filter request]
+    W3 -->|already visited| L0
+    W3 -->|depth + domain pass| W4[Acquire work token]
+  end
+
+  subgraph Fetch[IO and expansion]
+    W4 --> W5[Optional per-host delay throttle]
+    W5 --> W6[HTTP fetch + HTML parse]
+    W6 --> W7[Resolve links + same-host filter]
+    W7 --> W8[Enqueue depth+1 requests]
+    W8 --> W0
+  end
 ```
 
 ## Crate modules

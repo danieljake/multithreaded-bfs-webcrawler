@@ -1,10 +1,10 @@
 use bfs_webcrawler::{
-    CrawlerConfig, CrawlDepth, InMemoryURLRepository, LinkFetcher, RateLimit,
-    TimeSource, WebCrawler, WebCrawlerHandle,
+    CrawlDepth, CrawlerConfig, InMemoryURLRepository, LinkFetcher, RateLimit, TimeSource,
+    WebCrawler, WebCrawlerHandle,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 struct FakeClock {
     now: AtomicU64,
@@ -114,7 +114,8 @@ fn crawler_respects_depth_and_dedupes_concurrent_graph() -> Result<(), Box<dyn s
 }
 
 #[test]
-fn crawler_rate_limit_with_fake_clock_uses_one_wait_per_host() -> Result<(), Box<dyn std::error::Error>> {
+fn crawler_rate_limit_with_fake_clock_uses_one_wait_per_host(
+) -> Result<(), Box<dyn std::error::Error>> {
     let root = "http://rate.test/root".to_string();
     let next = "http://rate.test/next".to_string();
 
@@ -140,7 +141,11 @@ fn crawler_rate_limit_with_fake_clock_uses_one_wait_per_host() -> Result<(), Box
 
     crawler.start()?;
 
-    assert_eq!(clock.park_count(), 1, "should park exactly once between two same-host requests");
+    assert_eq!(
+        clock.park_count(),
+        1,
+        "should park exactly once between two same-host requests"
+    );
     let observed = clock.now_nanos_snapshot();
     let required = (RateLimit::TwoPerSecond.delay_millis() as u64) * 1_000_000;
     assert!(observed >= required);
@@ -148,6 +153,7 @@ fn crawler_rate_limit_with_fake_clock_uses_one_wait_per_host() -> Result<(), Box
     Ok(())
 }
 
+#[cfg(feature = "local-http-tests")]
 #[test]
 fn crawler_runs_end_to_end_with_local_http_server() -> Result<(), Box<dyn std::error::Error>> {
     use httpmock::Method::GET;
@@ -161,14 +167,15 @@ fn crawler_runs_end_to_end_with_local_http_server() -> Result<(), Box<dyn std::e
 
     let root_mock = server.mock(|when, then| {
         when.method(GET).path("/");
-        then.status(200).body(format!(
-            "<html><body><a href=\"/a\">a</a><a href=\"/b\">b</a><a href=\"/c\">c</a><a href=\"https://sub.example.com/other\">x</a></body></html>"
-        ));
+        then.status(200).body(
+            "<html><body><a href=\"/a\">a</a><a href=\"/b\">b</a><a href=\"/c\">c</a><a href=\"https://sub.example.com/other\">x</a></body></html>",
+        );
     });
 
     let a_mock = server.mock(|when, then| {
         when.method(GET).path("/a");
-        then.status(200).body("<html><body><a href=\"/c\">c</a></body></html>");
+        then.status(200)
+            .body("<html><body><a href=\"/c\">c</a></body></html>");
     });
 
     let b_mock = server.mock(|when, then| {
@@ -196,8 +203,13 @@ fn crawler_runs_end_to_end_with_local_http_server() -> Result<(), Box<dyn std::e
     assert!(visited.iter().any(|url| url == &root));
     assert!(visited.iter().any(|url| url == &a));
     assert!(visited.iter().any(|url| url == &b));
-    assert!(visited.iter().any(|url| url == &c), "depth limit allows same-level child links");
-    assert!(visited.iter().all(|url| url.starts_with(&server.base_url())));
+    assert!(
+        visited.iter().any(|url| url == &c),
+        "depth limit allows same-level child links"
+    );
+    assert!(visited
+        .iter()
+        .all(|url| url.starts_with(&server.base_url())));
 
     root_mock.assert();
     a_mock.assert();

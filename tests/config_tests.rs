@@ -1,4 +1,4 @@
-use bfs_webcrawler::{CrawlerConfig, CrawlDepth, RateLimit};
+use bfs_webcrawler::{CrawlDepth, CrawlerConfig, RateLimit};
 
 #[test]
 fn config_build_defaults_are_correct() {

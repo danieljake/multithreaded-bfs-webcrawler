@@ -4,7 +4,10 @@ mod model;
 mod repository;
 
 pub use config::{CrawlerConfig, CrawlerConfigBuilder, RateLimit};
-pub use crawler::{HttpFetcher, InMemoryWorkToken, LinkFetcher, MonotonicClock, TimeSource, WebCrawler, WebCrawlerHandle};
+pub use crawler::{
+    HttpFetcher, InMemoryWorkToken, LinkFetcher, MonotonicClock, TimeSource, WebCrawler,
+    WebCrawlerHandle,
+};
 pub use model::{CrawlDepth, CrawlRequest};
 pub use repository::{InMemoryURLRepository, WorkToken};
 
