@@ -38,12 +38,67 @@ impl RateLimit {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryPolicy {
+    max_retries: usize,
+    base_delay_ms: u64,
+    max_delay_ms: u64,
+    jitter_percent: u64,
+}
+
+impl RetryPolicy {
+    pub const fn new(
+        max_retries: usize,
+        base_delay_ms: u64,
+        max_delay_ms: u64,
+        jitter_percent: u64,
+    ) -> Self {
+        Self {
+            max_retries,
+            base_delay_ms,
+            max_delay_ms,
+            jitter_percent: if jitter_percent > 100 {
+                100
+            } else {
+                jitter_percent
+            },
+        }
+    }
+
+    pub const fn max_retries(self) -> usize {
+        self.max_retries
+    }
+
+    pub const fn base_delay_ms(self) -> u64 {
+        self.base_delay_ms
+    }
+
+    pub const fn max_delay_ms(self) -> u64 {
+        self.max_delay_ms
+    }
+
+    pub const fn jitter_percent(self) -> u64 {
+        self.jitter_percent
+    }
+
+    pub const fn max_attempts(self) -> usize {
+        self.max_retries + 1
+    }
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self::new(2, 250, 2_000, 20)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CrawlerConfig {
     start_url: String,
     max_depth: CrawlDepth,
     worker_count: usize,
     rate_limit: RateLimit,
+    retry_policy: RetryPolicy,
 }
 
 impl CrawlerConfig {
@@ -74,6 +129,10 @@ impl CrawlerConfig {
     pub fn delay_between_requests(&self) -> i64 {
         self.rate_limit.delay_millis()
     }
+
+    pub fn retry_policy(&self) -> RetryPolicy {
+        self.retry_policy
+    }
 }
 
 pub struct CrawlerConfigBuilder {
@@ -81,6 +140,7 @@ pub struct CrawlerConfigBuilder {
     max_depth: CrawlDepth,
     worker_count: usize,
     rate_limit: RateLimit,
+    retry_policy: RetryPolicy,
 }
 
 impl CrawlerConfigBuilder {
@@ -104,6 +164,11 @@ impl CrawlerConfigBuilder {
         self
     }
 
+    pub fn retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
+        self
+    }
+
     pub fn build(self) -> Result<CrawlerConfig, &'static str> {
         let start_url = self.start_url.ok_or("start_url must be provided")?;
 
@@ -116,6 +181,7 @@ impl CrawlerConfigBuilder {
             max_depth: self.max_depth,
             worker_count: self.worker_count,
             rate_limit: self.rate_limit,
+            retry_policy: self.retry_policy,
         })
     }
 }
@@ -127,6 +193,7 @@ impl Default for CrawlerConfigBuilder {
             max_depth: CrawlDepth::Depth3,
             worker_count: num_cpus::get(),
             rate_limit: RateLimit::OnePerSecond,
+            retry_policy: RetryPolicy::default(),
         }
     }
 }
@@ -189,5 +256,41 @@ mod tests {
         assert_eq!(config.max_depth(), CrawlDepth::Depth2);
         assert!(!RateLimit::TwoPerSecond.is_unlimited());
         assert!(RateLimit::Unlimited.is_unlimited());
+    }
+
+    #[test]
+    fn retry_policy_defaults_are_set_in_builder() {
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .build()
+            .unwrap();
+
+        assert_eq!(config.retry_policy(), RetryPolicy::default());
+        assert_eq!(config.retry_policy().max_retries(), 2);
+        assert_eq!(config.retry_policy().base_delay_ms(), 250);
+        assert_eq!(config.retry_policy().max_delay_ms(), 2_000);
+        assert_eq!(config.retry_policy().jitter_percent(), 20);
+    }
+
+    #[test]
+    fn builder_configures_custom_retry_policy() {
+        let policy = RetryPolicy::new(4, 50, 1_000, 10);
+        let config = CrawlerConfig::builder()
+            .start_url("https://example.com")
+            .retry_policy(policy)
+            .build()
+            .unwrap();
+
+        assert_eq!(config.retry_policy(), policy);
+        assert_eq!(config.retry_policy().max_retries(), 4);
+        assert_eq!(config.retry_policy().base_delay_ms(), 50);
+        assert_eq!(config.retry_policy().max_delay_ms(), 1_000);
+        assert_eq!(config.retry_policy().jitter_percent(), 10);
+    }
+
+    #[test]
+    fn retry_policy_constructor_caps_extreme_jitter() {
+        let policy = RetryPolicy::new(0, 100, 1000, 500);
+        assert_eq!(policy.jitter_percent(), 100);
     }
 }

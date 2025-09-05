@@ -1,5 +1,5 @@
 use bfs_webcrawler::{
-    CrawlDepth, CrawlerConfig, InMemoryURLRepository, LinkFetcher, RateLimit, TimeSource,
+    CrawlDepth, CrawlerConfig, FetchError, InMemoryURLRepository, LinkFetcher, RateLimit, TimeSource,
     WebCrawler, WebCrawlerHandle,
 };
 use std::collections::{HashMap, HashSet};
@@ -45,8 +45,21 @@ struct GraphFetcher {
 }
 
 impl LinkFetcher for GraphFetcher {
-    fn fetch_and_parse_links(&self, url: &str) -> HashSet<String> {
-        self.graph.get(url).cloned().unwrap_or_default()
+    fn fetch_and_parse_links(&self, url: &str) -> Result<HashSet<String>, FetchError> {
+        Ok(self.graph.get(url).cloned().unwrap_or_default())
+    }
+}
+
+#[derive(Clone)]
+struct FailingFetcher;
+
+impl LinkFetcher for FailingFetcher {
+    fn fetch_and_parse_links(&self, _url: &str) -> Result<HashSet<String>, FetchError> {
+        Err(FetchError::RetriesExhausted {
+            url: String::from("https://example.com"),
+            attempts: 3,
+            source: String::from("synthetic failure"),
+        })
     }
 }
 
@@ -149,6 +162,34 @@ fn crawler_rate_limit_with_fake_clock_uses_one_wait_per_host(
     let observed = clock.now_nanos_snapshot();
     let required = (RateLimit::TwoPerSecond.delay_millis() as u64) * 1_000_000;
     assert!(observed >= required);
+
+    Ok(())
+}
+
+#[test]
+fn crawler_records_fetch_failures_and_retries_in_metrics() -> Result<(), Box<dyn std::error::Error>> {
+    let config = CrawlerConfig::builder()
+        .start_url("https://example.com")
+        .max_depth(CrawlDepth::Depth0)
+        .worker_count(1)
+        .rate_limit(RateLimit::Unlimited)
+        .build()
+        .unwrap();
+
+    let crawler = WebCrawler::with_components(
+        config,
+        std::sync::Arc::new(InMemoryURLRepository::new()),
+        std::sync::Arc::new(FailingFetcher),
+        std::sync::Arc::new(FakeClock::new()),
+    )?;
+
+    crawler.start()?;
+    let stats = crawler.stats_snapshot();
+
+    assert_eq!(stats.visited, 1);
+    assert_eq!(stats.fetch_failures, 1);
+    assert_eq!(stats.fetch_retries, 2);
+    assert_eq!(stats.fetch_attempts, 1);
 
     Ok(())
 }

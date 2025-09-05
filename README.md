@@ -12,8 +12,10 @@
 - Deterministic, bounded-breadth traversal with deduped URLs
 - Exact host-only crawling policy
 - Host-level rate limiting with CAS loops and cache-aligned atomics
+- Retry-resilient fetch pipeline with bounded exponential backoff and deterministic jitter
 - Work-token based active worker accounting for clean termination
-- End-to-end tests for unit behavior, concurrency and local HTTP behavior
+- Lock-minimized crawl statistics with cacheline-aligned counters
+- End-to-end tests for unit behavior, concurrency, local HTTP behavior, and failure instrumentation
 
 ## Architecture
 
@@ -54,11 +56,11 @@ flowchart TD
 - `src/model.rs`
   - `CrawlDepth`, `CrawlRequest`
 - `src/config.rs`
-  - `CrawlerConfig`, `CrawlerConfigBuilder`, `RateLimit`
+  - `CrawlerConfig`, `CrawlerConfigBuilder`, `RateLimit`, `RetryPolicy`
 - `src/repository.rs`
   - `InMemoryURLRepository`, `WorkToken`
 - `src/crawler.rs`
-  - worker orchestration, parsing, depth expansion, per-host throttling
+  - worker orchestration, parsing, depth expansion, throttling, retry-aware fetch reporting, and metrics snapshots
 - `src/main.rs`
   - CLI integration via `clap`
 - `tests/*.rs`
@@ -83,6 +85,10 @@ Options:
 - `--depth` / `-d`: max crawl depth (`-1` for unlimited)
 - `--worker-count` / `-w`: worker threads
 - `--rate-delay-ms` / `-l`: milliseconds between requests per host (`<= 0` disables rate limit)
+- `--max-retries`: retry attempts after transient failures (`2` default)
+- `--retry-base-delay-ms`: first retry delay in milliseconds (`250` default)
+- `--retry-max-delay-ms`: maximum retry delay in milliseconds (`2000` default)
+- `--retry-jitter-percent`: backoff jitter percentage (`20` default)
 
 ## Testing
 

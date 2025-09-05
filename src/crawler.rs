@@ -1,8 +1,11 @@
-use crate::{CrawlDepth, CrawlRequest, CrawlerConfig, InMemoryURLRepository};
+use crate::{
+    CrawlDepth, CrawlRequest, CrawlerConfig, InMemoryURLRepository, RetryPolicy,
+};
 use crossbeam_utils::CachePadded;
 use dashmap::DashMap;
 use reqwest::blocking::Client;
 use scraper::{Html, Selector};
+use thiserror::Error;
 use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,6 +30,32 @@ impl std::fmt::Display for CrawlerError {
 }
 
 impl std::error::Error for CrawlerError {}
+
+#[derive(Debug, Error)]
+pub enum FetchError {
+    #[error("request failed for {url} after {attempts} attempts: {source}")]
+    RetriesExhausted {
+        url: String,
+        attempts: usize,
+        source: String,
+    },
+
+    #[error("request parsing failed for {url}: {source}")]
+    ParseFailed {
+        url: String,
+        attempts: usize,
+        source: String,
+    },
+}
+
+impl FetchError {
+    pub fn attempts(&self) -> usize {
+        match self {
+            Self::RetriesExhausted { attempts, .. } => *attempts,
+            Self::ParseFailed { attempts, .. } => *attempts,
+        }
+    }
+}
 
 pub trait TimeSource: Send + Sync {
     fn now_nanos(&self) -> u64;
@@ -65,27 +94,103 @@ impl TimeSource for MonotonicClock {
 }
 
 pub trait LinkFetcher: Send + Sync {
-    fn fetch_and_parse_links(&self, url: &str) -> HashSet<String>;
+    fn fetch_and_parse_links(&self, url: &str) -> Result<HashSet<String>, FetchError>;
+}
+
+#[derive(Debug, Clone)]
+struct CrawlStats {
+    enqueued: CachePadded<AtomicU64>,
+    visited: CachePadded<AtomicU64>,
+    dispatched: CachePadded<AtomicU64>,
+    skipped_visited: CachePadded<AtomicU64>,
+    skipped_depth_limit: CachePadded<AtomicU64>,
+    skipped_host_filter: CachePadded<AtomicU64>,
+    duplicate_links: CachePadded<AtomicU64>,
+    discovered_links: CachePadded<AtomicU64>,
+    fetch_attempts: CachePadded<AtomicU64>,
+    fetch_failures: CachePadded<AtomicU64>,
+    fetch_retries: CachePadded<AtomicU64>,
+}
+
+impl CrawlStats {
+    fn new() -> Self {
+        Self {
+            enqueued: CachePadded::new(AtomicU64::new(0)),
+            visited: CachePadded::new(AtomicU64::new(0)),
+            dispatched: CachePadded::new(AtomicU64::new(0)),
+            skipped_visited: CachePadded::new(AtomicU64::new(0)),
+            skipped_depth_limit: CachePadded::new(AtomicU64::new(0)),
+            skipped_host_filter: CachePadded::new(AtomicU64::new(0)),
+            duplicate_links: CachePadded::new(AtomicU64::new(0)),
+            discovered_links: CachePadded::new(AtomicU64::new(0)),
+            fetch_attempts: CachePadded::new(AtomicU64::new(0)),
+            fetch_failures: CachePadded::new(AtomicU64::new(0)),
+            fetch_retries: CachePadded::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn snapshot(&self) -> CrawlStatsSnapshot {
+        CrawlStatsSnapshot {
+            enqueued: self.enqueued.load(Ordering::Acquire),
+            visited: self.visited.load(Ordering::Acquire),
+            dispatched: self.dispatched.load(Ordering::Acquire),
+            skipped_visited: self.skipped_visited.load(Ordering::Acquire),
+            skipped_depth_limit: self.skipped_depth_limit.load(Ordering::Acquire),
+            skipped_host_filter: self.skipped_host_filter.load(Ordering::Acquire),
+            duplicate_links: self.duplicate_links.load(Ordering::Acquire),
+            discovered_links: self.discovered_links.load(Ordering::Acquire),
+            fetch_attempts: self.fetch_attempts.load(Ordering::Acquire),
+            fetch_failures: self.fetch_failures.load(Ordering::Acquire),
+            fetch_retries: self.fetch_retries.load(Ordering::Acquire),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CrawlStatsSnapshot {
+    pub enqueued: u64,
+    pub visited: u64,
+    pub dispatched: u64,
+    pub skipped_visited: u64,
+    pub skipped_depth_limit: u64,
+    pub skipped_host_filter: u64,
+    pub duplicate_links: u64,
+    pub discovered_links: u64,
+    pub fetch_attempts: u64,
+    pub fetch_failures: u64,
+    pub fetch_retries: u64,
+}
+
+enum RequestDecision {
+    Process,
+    SkipVisited,
+    SkipDepthLimit,
 }
 
 #[derive(Clone)]
 pub struct HttpFetcher {
     client: Client,
+    retry_policy: RetryPolicy,
 }
 
 impl Default for HttpFetcher {
     fn default() -> Self {
+        Self::with_retry_policy(RetryPolicy::default())
+    }
+}
+
+impl HttpFetcher {
+    pub fn with_retry_policy(retry_policy: RetryPolicy) -> Self {
         Self {
             client: Client::builder()
                 .timeout(Duration::from_secs(15))
                 .user_agent("bfs-webcrawler-rs/0.1 (+https://github.com)")
                 .build()
                 .expect("failed to build reqwest client"),
+            retry_policy,
         }
     }
-}
-
-impl HttpFetcher {
+    
     fn resolve_links(&self, base_url: &str, body: &str) -> HashSet<String> {
         static ANCHOR_SELECTOR: once_cell::sync::Lazy<Selector> =
             once_cell::sync::Lazy::new(|| Selector::parse("a").expect("selector is valid"));
@@ -108,19 +213,76 @@ impl HttpFetcher {
 
         links
     }
+
+    fn backoff_with_jitter(&self, attempt: usize, url: &str) -> u64 {
+        let attempts_minus_one = attempt as u64;
+        let exponential = 1_u64 << attempt.min(12);
+        let base = self.retry_policy.base_delay_ms().saturating_mul(exponential);
+        let mut delay_ms = base.min(self.retry_policy.max_delay_ms());
+
+        if delay_ms == 0 || self.retry_policy.jitter_percent() == 0 {
+            return delay_ms;
+        }
+
+        let mut seed = 0xcbf29ce484222325u64;
+        for &byte in url.as_bytes() {
+            seed ^= byte as u64;
+            seed = seed.wrapping_mul(0x100000001b3);
+        }
+        seed ^= attempts_minus_one.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+
+        let max_jitter = delay_ms.saturating_mul(self.retry_policy.jitter_percent()) / 100;
+        if max_jitter == 0 {
+            return delay_ms;
+        }
+
+        let jitter = seed % (max_jitter + 1);
+        delay_ms = delay_ms.saturating_sub(max_jitter / 2).saturating_add(jitter);
+        delay_ms.max(1)
+    }
 }
 
 impl LinkFetcher for HttpFetcher {
-    fn fetch_and_parse_links(&self, url: &str) -> HashSet<String> {
-        let body = self
-            .client
-            .get(url)
-            .send()
-            .ok()
-            .and_then(|resp| resp.text().ok())
-            .unwrap_or_default();
+    fn fetch_and_parse_links(&self, url: &str) -> Result<HashSet<String>, FetchError> {
+        if Url::parse(url).is_err() {
+            return Err(FetchError::ParseFailed {
+                url: url.to_string(),
+                attempts: 1,
+                source: String::from("invalid request URL"),
+            });
+        }
 
-        self.resolve_links(url, &body)
+        for attempt in 0..self.retry_policy.max_attempts() {
+            let response = self.client.get(url).send();
+            match response {
+                Ok(response) => {
+                    let body = response.text().map_err(|err| FetchError::ParseFailed {
+                        url: url.to_string(),
+                        attempts: attempt + 1,
+                        source: err.to_string(),
+                    })?;
+
+                    return Ok(self.resolve_links(url, &body));
+                }
+                Err(err) => {
+                    if attempt + 1 < self.retry_policy.max_attempts() {
+                        let backoff_ms = self.backoff_with_jitter(attempt, url);
+                        if backoff_ms > 0 {
+                            thread::sleep(Duration::from_millis(backoff_ms));
+                        }
+                        continue;
+                    }
+
+                    return Err(FetchError::RetriesExhausted {
+                        url: url.to_string(),
+                        attempts: attempt + 1,
+                        source: err.to_string(),
+                    });
+                }
+            }
+        }
+
+        unreachable!("retry loop always returns before reaching here");
     }
 }
 
@@ -133,6 +295,7 @@ pub struct WebCrawler {
     time_source: Arc<dyn TimeSource>,
     last_request_time: Arc<DashMap<String, CachePadded<AtomicU64>>>,
     cancelled: Arc<AtomicBool>,
+    stats: Arc<CrawlStats>,
 }
 
 pub type WebCrawlerHandle = Arc<WebCrawler>;
@@ -159,18 +322,22 @@ impl WebCrawler {
             time_source,
             last_request_time: Arc::new(DashMap::new()),
             cancelled: Arc::new(AtomicBool::new(false)),
+            stats: Arc::new(CrawlStats::new()),
         };
 
         let root = CrawlRequest::new(crawler.config.start_url(), CrawlDepth::Depth0)
             .expect("non-empty root URL");
-        crawler.repository.add_to_queue(root);
+        if crawler.repository.add_to_queue(root) {
+            crawler.stats.enqueued.fetch_add(1, Ordering::Relaxed);
+        }
 
         Ok(Arc::new(crawler))
     }
 
     pub fn new(config: CrawlerConfig) -> Result<WebCrawlerHandle, CrawlerError> {
         let repository = Arc::new(InMemoryURLRepository::new());
-        let fetcher: Arc<dyn LinkFetcher> = Arc::new(HttpFetcher::default());
+        let fetcher: Arc<dyn LinkFetcher> =
+            Arc::new(HttpFetcher::with_retry_policy(config.retry_policy()));
         let time_source: Arc<dyn TimeSource> = Arc::new(MonotonicClock::new());
 
         Self::with_components(config, repository, fetcher, time_source)
@@ -179,6 +346,7 @@ impl WebCrawler {
     pub fn start(self: &WebCrawlerHandle) -> Result<(), CrawlerError> {
         let worker_count = self.config.worker_count().max(1);
         let mut handles = Vec::with_capacity(worker_count);
+        let started_at = Instant::now();
 
         for worker_id in 0..worker_count {
             let crawler = Arc::clone(self);
@@ -198,6 +366,27 @@ impl WebCrawler {
             }
         }
 
+        let elapsed_ms = started_at.elapsed().as_millis();
+        let snapshot = self.stats.snapshot();
+        println!(
+            "Crawl complete in {elapsed_ms}ms: enqueued={enqueued}, visited={visited}, dispatched={dispatched}, \
+            skipped_visited={skipped_visited}, skipped_depth={skipped_depth}, skipped_host={skipped_host}, \
+            duplicates={duplicates}, discovered={discovered}, fetch_attempts={fetch_attempts}, \
+            fetch_failures={fetch_failures}, fetch_retries={fetch_retries}",
+            elapsed_ms = elapsed_ms,
+            enqueued = snapshot.enqueued,
+            visited = snapshot.visited,
+            dispatched = snapshot.dispatched,
+            skipped_visited = snapshot.skipped_visited,
+            skipped_depth = snapshot.skipped_depth_limit,
+            skipped_host = snapshot.skipped_host_filter,
+            duplicates = snapshot.duplicate_links,
+            discovered = snapshot.discovered_links,
+            fetch_attempts = snapshot.fetch_attempts,
+            fetch_failures = snapshot.fetch_failures,
+            fetch_retries = snapshot.fetch_retries
+        );
+
         Ok(())
     }
 
@@ -215,7 +404,20 @@ impl WebCrawler {
             }
 
             let request = request.expect("already checked");
-            if !self.should_process(&request) {
+            self.stats.dispatched.fetch_add(1, Ordering::Relaxed);
+            match self.should_process(&request) {
+                RequestDecision::Process => {}
+                RequestDecision::SkipVisited => {
+                    self.stats.skipped_visited.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                RequestDecision::SkipDepthLimit => {
+                    self.stats.skipped_depth_limit.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
+
+            if self.cancelled.load(Ordering::Acquire) {
                 continue;
             }
 
@@ -228,16 +430,21 @@ impl WebCrawler {
         self.repository.is_empty() && self.repository.get_active_workers() == 0
     }
 
-    fn should_process(&self, request: &CrawlRequest) -> bool {
+    fn should_process(&self, request: &CrawlRequest) -> RequestDecision {
         if self.repository.is_visited(&request.url) {
-            return false;
+            return RequestDecision::SkipVisited;
         }
 
-        self.config.max_depth_value() < 0 || request.depth_value() <= self.config.max_depth_value()
+        if self.config.max_depth_value() >= 0 && request.depth_value() > self.config.max_depth_value() {
+            return RequestDecision::SkipDepthLimit;
+        }
+
+        RequestDecision::Process
     }
 
     fn handle_request(&self, request: CrawlRequest) {
         self.enforce_rate_limit(&request.url);
+        self.stats.visited.fetch_add(1, Ordering::Relaxed);
         self.repository.mark_visited(&request.url);
 
         println!(
@@ -246,7 +453,22 @@ impl WebCrawler {
             request.depth.value()
         );
 
-        let links = self.fetcher.fetch_and_parse_links(&request.url);
+        self.stats.fetch_attempts.fetch_add(1, Ordering::Relaxed);
+        let links = match self.fetcher.fetch_and_parse_links(&request.url) {
+            Ok(links) => links,
+            Err(err) => {
+                self.stats
+                    .fetch_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                let retries = err.attempts().saturating_sub(1) as u64;
+                if retries > 0 {
+                    self.stats.fetch_retries.fetch_add(retries, Ordering::Relaxed);
+                }
+
+                return;
+            }
+        };
+
         println!("Links found at {}:", request.url);
         for link in &links {
             println!("{link}");
@@ -257,14 +479,22 @@ impl WebCrawler {
     }
 
     fn enqueue_next(&self, links: HashSet<String>, next_depth: CrawlDepth) {
-        links
-            .into_iter()
-            .filter(|link| self.is_valid_link(link))
-            .for_each(|link| {
-                let request =
-                    CrawlRequest::new(link, next_depth).expect("url is expected to be non-empty");
-                self.repository.add_to_queue(request);
-            });
+        for link in links {
+            if !self.is_valid_link(&link) {
+                self.stats
+                    .skipped_host_filter
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+
+            let request =
+                CrawlRequest::new(link, next_depth).expect("url is expected to be non-empty");
+            if self.repository.add_to_queue(request) {
+                self.stats.discovered_links.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.stats.duplicate_links.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn next_depth_for(&self, depth: &CrawlDepth) -> CrawlDepth {
@@ -343,6 +573,10 @@ impl WebCrawler {
         self.repository.visited_urls_snapshot()
     }
 
+    pub fn stats_snapshot(&self) -> CrawlStatsSnapshot {
+        self.stats.snapshot()
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
@@ -411,7 +645,7 @@ mod tests {
     struct PanicFetcher;
 
     impl LinkFetcher for PanicFetcher {
-        fn fetch_and_parse_links(&self, _url: &str) -> HashSet<String> {
+        fn fetch_and_parse_links(&self, _url: &str) -> Result<HashSet<String>, FetchError> {
             panic!("intentional panic in test fetcher")
         }
     }
@@ -460,7 +694,7 @@ mod tests {
     #[test]
     fn fetcher_handles_broken_url_without_panic() {
         let fetcher = HttpFetcher::default();
-        assert!(fetcher.fetch_and_parse_links("not-a-url").is_empty());
+        assert!(fetcher.fetch_and_parse_links("not-a-url").is_err());
     }
 
     #[cfg(feature = "local-http-tests")]
@@ -471,7 +705,7 @@ mod tests {
             "text/html; charset=utf-8".to_string(),
         );
         let fetcher = HttpFetcher::default();
-        let links = fetcher.fetch_and_parse_links(&url);
+        let links = fetcher.fetch_and_parse_links(&url).unwrap();
         handle.join().unwrap();
 
         assert!(links.contains(&format!("{url}/one")));
@@ -486,7 +720,7 @@ mod tests {
             "application/octet-stream".to_string(),
         );
         let fetcher = HttpFetcher::default();
-        let links = fetcher.fetch_and_parse_links(&url);
+        let links = fetcher.fetch_and_parse_links(&url).unwrap_or_default();
         handle.join().unwrap();
 
         assert!(links.is_empty());
@@ -936,14 +1170,17 @@ mod tests {
         )
         .unwrap();
 
-        assert!(!crawler.should_process(
-            &CrawlRequest::new("https://example.com/v1", CrawlDepth::Depth0).unwrap()
+        assert!(matches!(
+            crawler.should_process(&CrawlRequest::new("https://example.com/v1", CrawlDepth::Depth0).unwrap()),
+            RequestDecision::SkipVisited
         ));
-        assert!(crawler.should_process(
-            &CrawlRequest::new("https://example.com/v2", CrawlDepth::Depth1).unwrap()
+        assert!(matches!(
+            crawler.should_process(&CrawlRequest::new("https://example.com/v2", CrawlDepth::Depth1).unwrap()),
+            RequestDecision::Process
         ));
-        assert!(!crawler.should_process(
-            &CrawlRequest::new("https://example.com/v3", CrawlDepth::Depth2).unwrap()
+        assert!(matches!(
+            crawler.should_process(&CrawlRequest::new("https://example.com/v3", CrawlDepth::Depth2).unwrap()),
+            RequestDecision::SkipDepthLimit
         ));
     }
 
@@ -1013,8 +1250,8 @@ mod tests {
     }
 
     impl LinkFetcher for TestFetcher {
-        fn fetch_and_parse_links(&self, _url: &str) -> HashSet<String> {
-            self.links.clone()
+        fn fetch_and_parse_links(&self, _url: &str) -> Result<HashSet<String>, FetchError> {
+            Ok(self.links.clone())
         }
     }
 
@@ -1044,9 +1281,9 @@ mod tests {
     struct SleepingFetcher;
 
     impl LinkFetcher for SleepingFetcher {
-        fn fetch_and_parse_links(&self, _url: &str) -> HashSet<String> {
+        fn fetch_and_parse_links(&self, _url: &str) -> Result<HashSet<String>, FetchError> {
             thread::sleep(std::time::Duration::from_millis(300));
-            HashSet::new()
+            Ok(HashSet::new())
         }
     }
 

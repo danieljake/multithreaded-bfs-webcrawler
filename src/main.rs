@@ -1,5 +1,5 @@
 use bfs_webcrawler::{
-    CrawlDepth, CrawlerConfig, CrawlerError, RateLimit, WebCrawler, WebCrawlerHandle,
+    CrawlDepth, CrawlerConfig, CrawlerError, RateLimit, RetryPolicy, WebCrawler, WebCrawlerHandle,
 };
 use clap::Parser;
 
@@ -21,6 +21,22 @@ struct Cli {
     /// Per-host delay between requests in milliseconds. <= 0 disables rate limiting.
     #[arg(short = 'l', long = "rate-delay-ms", default_value = "1000")]
     rate_delay_ms: i64,
+
+    /// Number of retries after a failed request.
+    #[arg(long, default_value = "2")]
+    max_retries: usize,
+
+    /// Initial retry backoff in milliseconds.
+    #[arg(long = "retry-base-delay-ms", default_value = "250")]
+    retry_base_delay_ms: u64,
+
+    /// Maximum retry backoff in milliseconds.
+    #[arg(long = "retry-max-delay-ms", default_value = "2000")]
+    retry_max_delay_ms: u64,
+
+    /// Retry jitter percentage (0..100).
+    #[arg(long = "retry-jitter-percent", default_value = "20")]
+    retry_jitter_percent: u64,
 }
 
 #[cfg(not(test))]
@@ -64,6 +80,12 @@ fn run_with_args_and_factory(
         .max_depth(max_depth)
         .worker_count(cli.worker_count)
         .rate_limit(rate_limit)
+        .retry_policy(RetryPolicy::new(
+            cli.max_retries,
+            cli.retry_base_delay_ms,
+            cli.retry_max_delay_ms,
+            cli.retry_jitter_percent,
+        ))
         .build()
     {
         Ok(config) => config,
@@ -102,7 +124,10 @@ mod tests {
     struct NoopClock;
 
     impl LinkFetcher for PanickingFetcher {
-        fn fetch_and_parse_links(&self, _url: &str) -> HashSet<String> {
+        fn fetch_and_parse_links(
+            &self,
+            _url: &str,
+        ) -> Result<HashSet<String>, bfs_webcrawler::FetchError> {
             panic!("boom");
         }
     }
