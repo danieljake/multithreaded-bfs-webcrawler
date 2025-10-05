@@ -20,36 +20,40 @@
 ## Architecture
 
 ```mermaid
-flowchart TD
-  subgraph Inbound[CLI and Runtime]
-    S0([bfs-webcrawler CLI]) -->|parse + validate| CFG[Build CrawlerConfig]
-  end
+flowchart LR
+    CLI[CLI startup] --> CFG[Parse and validate input flags]
+    CFG --> CORE[Build CrawlerConfig]
+    CORE --> ENQ[Queue seed URL]
+    ENQ --> SPAWN[Spawn worker pool]
 
-  subgraph Orchestrator[Crawler Core]
-    CFG --> S1[Enqueue root URL]
-    S1 --> S2[Spawn worker pool]
-    S2 --> L0[Worker loop waits on queue]
-  end
+    SPAWN --> LOOP[Worker loop: pull request]
+    LOOP --> VISITED{Already visited or depth exceeded?}
+    VISITED -->|yes| SKIP[Increment skip metric]
+    VISITED -->|no| LIMIT[Host throttling]
+    LIMIT --> FETCH[HTTP fetch + HTML parse]
+    FETCH --> RETRY{Transient failure?}
 
-  subgraph Workers[Worker Loop]
-    L0 -->|timeout / no work| W0{No queue item}
-    W0 -->|yes| W1{Active workers still running?}
-    W1 -->|yes| L0
-    W1 -->|no| W2[Shutdown signal]
-
-    W0 -->|no| W3[Filter request]
-    W3 -->|already visited| L0
-    W3 -->|depth + domain pass| W4[Acquire work token]
-  end
-
-  subgraph Fetch[IO and expansion]
-    W4 --> W5[Optional per-host delay throttle]
-    W5 --> W6[HTTP fetch + HTML parse]
-    W6 --> W7[Resolve links + same-host filter]
-    W7 --> W8[Enqueue depth+1 requests]
-    W8 --> W0
-  end
+    RETRY -->|yes| JITTER[Deterministic backoff + jitter]
+    JITTER --> FETCH
+    RETRY -->|no| EXTRACT[Resolve and dedupe links]
+    EXTRACT --> FILTER[Domain filter + enqueue]
+    FILTER --> LOOP
+    SKIP --> LOOP
+    RETRY -->|exhausted| ERROR[Track fetch failure]
+    ERROR --> LOOP
 ```
+
+## Observability
+
+The crawler exposes a lock-minimized `CrawlStatsSnapshot` to capture:
+
+- `enqueued`, `visited`, and `dispatched` throughput
+- skip reasons (`visited`, `depth_limit`, `host_filter`)
+- dedupe behavior (`duplicate_links` vs `discovered_links`)
+- fetch resilience (`fetch_attempts`, `fetch_failures`, `fetch_retries`)
+
+In addition to the end summary line printed from `start()`, callers can sample
+`crawler.stats_snapshot()` for structured metrics.
 
 ## Crate modules
 

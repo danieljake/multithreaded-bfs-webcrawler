@@ -697,6 +697,37 @@ mod tests {
         assert!(fetcher.fetch_and_parse_links("not-a-url").is_err());
     }
 
+    #[test]
+    fn http_fetcher_backoff_is_deterministic_for_same_inputs() {
+        let fetcher = HttpFetcher::with_retry_policy(RetryPolicy::new(4, 250, 2_000, 27));
+
+        let a = fetcher.backoff_with_jitter(2, "https://example.com/path");
+        let b = fetcher.backoff_with_jitter(2, "https://example.com/path");
+
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn http_fetcher_backoff_with_zero_jitter_is_exact_multiplier() {
+        let fetcher = HttpFetcher::with_retry_policy(RetryPolicy::new(4, 200, 5_000, 0));
+
+        assert_eq!(fetcher.backoff_with_jitter(3, "https://example.com"), 1600);
+        assert_eq!(fetcher.backoff_with_jitter(12, "https://example.com"), 5_000);
+    }
+
+    #[test]
+    fn http_fetcher_backoff_stays_within_jitter_and_cap_bounds() {
+        let fetcher = HttpFetcher::with_retry_policy(RetryPolicy::new(6, 250, 1_000, 30));
+
+        let delay = fetcher.backoff_with_jitter(8, "https://example.com/retry");
+        let max_jitter = 1_000_u64 * 30 / 100;
+        let lower = 1_000_u64.saturating_sub(max_jitter / 2);
+        let upper = 1_000_u64 + max_jitter;
+        assert!(delay >= lower);
+        assert!(delay <= upper);
+        assert!(delay >= 1);
+    }
+
     #[cfg(feature = "local-http-tests")]
     #[test]
     fn fetcher_fetch_and_parse_links_with_valid_html_body() {
