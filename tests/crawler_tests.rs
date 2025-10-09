@@ -58,7 +58,7 @@ impl LinkFetcher for FailingFetcher {
         Err(FetchError::RetriesExhausted {
             url: String::from("https://example.com"),
             attempts: 3,
-            source: String::from("synthetic failure"),
+            details: String::from("synthetic failure"),
         })
     }
 }

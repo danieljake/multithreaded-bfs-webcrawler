@@ -33,18 +33,18 @@ impl std::error::Error for CrawlerError {}
 
 #[derive(Debug, Error)]
 pub enum FetchError {
-    #[error("request failed for {url} after {attempts} attempts: {source}")]
+    #[error("request failed for {url} after {attempts} attempts: {details}")]
     RetriesExhausted {
         url: String,
         attempts: usize,
-        source: String,
+        details: String,
     },
 
-    #[error("request parsing failed for {url}: {source}")]
+    #[error("request parsing failed for {url}: {details}")]
     ParseFailed {
         url: String,
         attempts: usize,
-        source: String,
+        details: String,
     },
 }
 
@@ -97,7 +97,7 @@ pub trait LinkFetcher: Send + Sync {
     fn fetch_and_parse_links(&self, url: &str) -> Result<HashSet<String>, FetchError>;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CrawlStats {
     enqueued: CachePadded<AtomicU64>,
     visited: CachePadded<AtomicU64>,
@@ -248,7 +248,7 @@ impl LinkFetcher for HttpFetcher {
             return Err(FetchError::ParseFailed {
                 url: url.to_string(),
                 attempts: 1,
-                source: String::from("invalid request URL"),
+                details: String::from("invalid request URL"),
             });
         }
 
@@ -259,7 +259,7 @@ impl LinkFetcher for HttpFetcher {
                     let body = response.text().map_err(|err| FetchError::ParseFailed {
                         url: url.to_string(),
                         attempts: attempt + 1,
-                        source: err.to_string(),
+                        details: err.to_string(),
                     })?;
 
                     return Ok(self.resolve_links(url, &body));
@@ -276,7 +276,7 @@ impl LinkFetcher for HttpFetcher {
                     return Err(FetchError::RetriesExhausted {
                         url: url.to_string(),
                         attempts: attempt + 1,
-                        source: err.to_string(),
+                        details: err.to_string(),
                     });
                 }
             }
