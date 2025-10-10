@@ -33,3 +33,8 @@ local-http-tests = []
 [dev-dependencies]
 httpmock = "0.7.0"
 proptest = "1.6.0"
+criterion = "0.5.1"
+
+[[bench]]
+name = "crawler_perf"
+harness = false

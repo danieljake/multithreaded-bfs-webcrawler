@@ -102,6 +102,18 @@ cargo fmt -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 
+## Benchmarking and fuzz checks
+
+```bash
+cargo bench --bench crawler_perf
+cargo test fuzz_tests
+```
+
+Benchmarks cover:
+
+- deterministic retry delay computation under jitter/backoff settings
+- link extraction throughput across small and large synthetic HTML payloads
+
 ## Git hooks
 
 Install local hooks (run once per clone):

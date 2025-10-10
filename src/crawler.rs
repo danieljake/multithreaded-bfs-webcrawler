@@ -97,6 +97,28 @@ pub trait LinkFetcher: Send + Sync {
     fn fetch_and_parse_links(&self, url: &str) -> Result<HashSet<String>, FetchError>;
 }
 
+pub fn extract_links(base_url: &str, body: &str) -> HashSet<String> {
+    static ANCHOR_SELECTOR: once_cell::sync::Lazy<Selector> =
+        once_cell::sync::Lazy::new(|| Selector::parse("a").expect("selector is valid"));
+
+    let mut links = HashSet::new();
+    let root = match Url::parse(base_url) {
+        Ok(root) => root,
+        Err(_) => return links,
+    };
+    let parsed_document = Html::parse_document(body);
+
+    for anchor in parsed_document.select(&ANCHOR_SELECTOR) {
+        if let Some(href) = anchor.value().attr("href") {
+            if let Ok(abs) = root.join(href) {
+                links.insert(abs.to_string());
+            }
+        }
+    }
+
+    links
+}
+
 #[derive(Debug)]
 struct CrawlStats {
     enqueued: CachePadded<AtomicU64>,
@@ -192,26 +214,11 @@ impl HttpFetcher {
     }
     
     fn resolve_links(&self, base_url: &str, body: &str) -> HashSet<String> {
-        static ANCHOR_SELECTOR: once_cell::sync::Lazy<Selector> =
-            once_cell::sync::Lazy::new(|| Selector::parse("a").expect("selector is valid"));
+        extract_links(base_url, body)
+    }
 
-        let mut links = HashSet::new();
-        let root = match Url::parse(base_url) {
-            Ok(root) => root,
-            Err(_) => return links,
-        };
-        let parsed_document = Html::parse_document(body);
-
-        for anchor in parsed_document.select(&ANCHOR_SELECTOR) {
-            let href = anchor.value().attr("href");
-            if let Some(href) = href {
-                if let Ok(abs) = root.join(href) {
-                    links.insert(abs.to_string());
-                }
-            }
-        }
-
-        links
+    pub fn compute_retry_backoff_millis(&self, attempt: usize, url: &str) -> u64 {
+        self.backoff_with_jitter(attempt, url)
     }
 
     fn backoff_with_jitter(&self, attempt: usize, url: &str) -> u64 {
