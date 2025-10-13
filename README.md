@@ -20,27 +20,35 @@
 ## Architecture
 
 ```mermaid
-flowchart LR
-    CLI[CLI startup] --> CFG[Parse and validate input flags]
-    CFG --> CORE[Build CrawlerConfig]
-    CORE --> ENQ[Queue seed URL]
-    ENQ --> SPAWN[Spawn worker pool]
+flowchart TD
+    A[CLI startup] --> B[Parse and validate input flags]
+    B --> C[Build CrawlerConfig]
+    C --> D[Seed frontier with start URL]
+    D --> E[Spawn worker pool]
 
-    SPAWN --> LOOP[Worker loop: pull request]
-    LOOP --> VISITED{Already visited or depth exceeded?}
-    VISITED -->|yes| SKIP[Increment skip metric]
-    VISITED -->|no| LIMIT[Host throttling]
-    LIMIT --> FETCH[HTTP fetch + HTML parse]
-    FETCH --> RETRY{Transient failure?}
+    E --> F[crawl_loop]
+    F --> G[Try dequeue request]
+    G --> H{Already visited or depth exceeded?}
+    H -->|yes| I[Track skip reason]
+    I --> F
 
-    RETRY -->|yes| JITTER[Deterministic backoff + jitter]
-    JITTER --> FETCH
-    RETRY -->|no| EXTRACT[Resolve and dedupe links]
-    EXTRACT --> FILTER[Domain filter + enqueue]
-    FILTER --> LOOP
-    SKIP --> LOOP
-    RETRY -->|exhausted| ERROR[Track fetch failure]
-    ERROR --> LOOP
+    H -->|no| J[Host-aware rate limiting]
+    J --> K[fetch_and_parse_links]
+    K --> L{Fetch succeeded?}
+
+    L -->|no| M[Track failure + retries]
+    M --> F
+
+    L -->|yes| N[Extract absolute links]
+    N --> O[Filter same-host links]
+    O --> P{Link accepted?}
+    P -->|no| Q[Track host filter skip]
+    P -->|yes| R[Enqueue with dedupe]
+    Q --> F
+    R --> F
+
+    F --> S[No queue + no active workers]
+    S --> T[Emit CrawlStatsSnapshot]
 ```
 
 ## Observability
@@ -51,9 +59,38 @@ The crawler exposes a lock-minimized `CrawlStatsSnapshot` to capture:
 - skip reasons (`visited`, `depth_limit`, `host_filter`)
 - dedupe behavior (`duplicate_links` vs `discovered_links`)
 - fetch resilience (`fetch_attempts`, `fetch_failures`, `fetch_retries`)
+- fetch latency distribution in nanoseconds (`fetch_duration_min_nanos`, `fetch_duration_max_nanos`, `fetch_duration_avg_nanos`)
 
 In addition to the end summary line printed from `start()`, callers can sample
 `crawler.stats_snapshot()` for structured metrics.
+
+Example `--metrics-json` output:
+
+```json
+{
+  "status": "complete",
+  "start_url": "https://example.com",
+  "elapsed_ms": 184,
+  "stats": {
+    "enqueued": 1,
+    "visited": 12,
+    "dispatched": 12,
+    "skipped_visited": 0,
+    "skipped_depth_limit": 4,
+    "skipped_host_filter": 3,
+    "duplicate_links": 1,
+    "discovered_links": 12,
+    "fetch_attempts": 12,
+    "fetch_failures": 0,
+    "fetch_retries": 0,
+    "fetch_duration_samples": 12,
+    "fetch_duration_sum_nanos": 23100000,
+    "fetch_duration_min_nanos": 1200000,
+    "fetch_duration_max_nanos": 3100000,
+    "fetch_duration_avg_nanos": 1925000
+  }
+}
+```
 
 ## Crate modules
 
@@ -93,6 +130,7 @@ Options:
 - `--retry-base-delay-ms`: first retry delay in milliseconds (`250` default)
 - `--retry-max-delay-ms`: maximum retry delay in milliseconds (`2000` default)
 - `--retry-jitter-percent`: backoff jitter percentage (`20` default)
+- `--metrics-json`: write final structured crawl metrics JSON to a file (`-` prints to stdout)
 
 ## Testing
 

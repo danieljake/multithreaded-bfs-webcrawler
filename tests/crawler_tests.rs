@@ -1,10 +1,11 @@
 use bfs_webcrawler::{
-    CrawlDepth, CrawlerConfig, FetchError, InMemoryURLRepository, LinkFetcher, RateLimit, TimeSource,
-    WebCrawler, WebCrawlerHandle,
+    CrawlDepth, CrawlerConfig, FetchError, InMemoryURLRepository, LinkFetcher, RateLimit,
+    TimeSource, WebCrawler, WebCrawlerHandle,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 struct FakeClock {
     now: AtomicU64,
@@ -63,6 +64,16 @@ impl LinkFetcher for FailingFetcher {
     }
 }
 
+#[derive(Clone)]
+struct SleepingSuccessFetcher;
+
+impl LinkFetcher for SleepingSuccessFetcher {
+    fn fetch_and_parse_links(&self, _url: &str) -> Result<HashSet<String>, FetchError> {
+        std::thread::sleep(Duration::from_millis(1));
+        Ok(HashSet::new())
+    }
+}
+
 #[test]
 fn crawler_filters_links_to_exact_domain() {
     let config = CrawlerConfig::builder()
@@ -87,6 +98,39 @@ fn crawler_filters_links_to_exact_domain() {
     assert!(!crawler.is_valid_link("https://blog.example.com/path"));
     assert!(!crawler.is_valid_link("https://example.com.malicious"));
     assert!(!crawler.is_valid_link("invalid-url"));
+}
+
+#[test]
+fn crawler_records_fetch_latency_metrics_for_successful_fetches(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config = CrawlerConfig::builder()
+        .start_url("https://example.com")
+        .max_depth(CrawlDepth::Depth0)
+        .worker_count(1)
+        .rate_limit(RateLimit::Unlimited)
+        .build()
+        .unwrap();
+
+    let crawler = WebCrawler::with_components(
+        config,
+        std::sync::Arc::new(InMemoryURLRepository::new()),
+        std::sync::Arc::new(SleepingSuccessFetcher),
+        std::sync::Arc::new(FakeClock::new()),
+    )?;
+
+    crawler.start()?;
+    let stats = crawler.stats_snapshot();
+
+    assert_eq!(stats.fetch_failures, 0);
+    assert_eq!(stats.fetch_attempts, 1);
+    assert_eq!(stats.fetch_duration_samples, 1);
+    assert!(stats.fetch_duration_max_nanos >= stats.fetch_duration_min_nanos);
+    assert_eq!(
+        stats.fetch_duration_avg_nanos,
+        stats.fetch_duration_sum_nanos / stats.fetch_duration_samples
+    );
+
+    Ok(())
 }
 
 #[test]
@@ -167,7 +211,8 @@ fn crawler_rate_limit_with_fake_clock_uses_one_wait_per_host(
 }
 
 #[test]
-fn crawler_records_fetch_failures_and_retries_in_metrics() -> Result<(), Box<dyn std::error::Error>> {
+fn crawler_records_fetch_failures_and_retries_in_metrics() -> Result<(), Box<dyn std::error::Error>>
+{
     let config = CrawlerConfig::builder()
         .start_url("https://example.com")
         .max_depth(CrawlDepth::Depth0)

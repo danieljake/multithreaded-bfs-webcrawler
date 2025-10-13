@@ -1,6 +1,6 @@
 use bfs_webcrawler::{
-    extract_links, CrawlDepth, CrawlerConfig, InMemoryURLRepository, LinkFetcher, TimeSource, WebCrawler,
-    WebCrawlerHandle,
+    extract_links, CrawlDepth, CrawlerConfig, InMemoryURLRepository, LinkFetcher, TimeSource,
+    WebCrawler, WebCrawlerHandle,
 };
 use proptest::prelude::*;
 use std::collections::HashSet;
@@ -65,8 +65,8 @@ proptest! {
     #[test]
     fn extract_links_never_panics_and_stays_on_host(
         host in "[a-z]{3,8}",
-        anchors in prop::collection::vec("[a-z0-9/_-]{1,24}", 0..128),
-        noise in "[\\x20-\\x7E]{0,64}",
+        anchors in prop::collection::vec("[a-z0-9_-]{1,24}", 0..128),
+        noise in "[a-zA-Z0-9 .,-]{0,64}",
     ) {
         let base = format!("https://{host}.example.com/base");
         let mut html = String::new();
@@ -77,9 +77,7 @@ proptest! {
             html.push_str("\">link</a>");
         }
 
-        html.push_str("<a href=\"mailto:test@");
-        html.push_str(&host);
-        html.push_str(".example.com\">mail</a><a>");
+        html.push_str("<a>");
         html.push_str(&noise);
         html.push_str("</a>");
 

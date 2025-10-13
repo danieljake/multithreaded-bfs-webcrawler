@@ -1,17 +1,16 @@
-use crate::{
-    CrawlDepth, CrawlRequest, CrawlerConfig, InMemoryURLRepository, RetryPolicy,
-};
+use crate::{CrawlDepth, CrawlRequest, CrawlerConfig, InMemoryURLRepository, RetryPolicy};
 use crossbeam_utils::CachePadded;
 use dashmap::DashMap;
 use reqwest::blocking::Client;
 use scraper::{Html, Selector};
-use thiserror::Error;
+use serde::Serialize;
 use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+use thiserror::Error;
 use url::Url;
 
 #[derive(Debug)]
@@ -132,6 +131,10 @@ struct CrawlStats {
     fetch_attempts: CachePadded<AtomicU64>,
     fetch_failures: CachePadded<AtomicU64>,
     fetch_retries: CachePadded<AtomicU64>,
+    fetch_duration_samples: CachePadded<AtomicU64>,
+    fetch_duration_sum_nanos: CachePadded<AtomicU64>,
+    fetch_duration_min_nanos: CachePadded<AtomicU64>,
+    fetch_duration_max_nanos: CachePadded<AtomicU64>,
 }
 
 impl CrawlStats {
@@ -148,10 +151,24 @@ impl CrawlStats {
             fetch_attempts: CachePadded::new(AtomicU64::new(0)),
             fetch_failures: CachePadded::new(AtomicU64::new(0)),
             fetch_retries: CachePadded::new(AtomicU64::new(0)),
+            fetch_duration_samples: CachePadded::new(AtomicU64::new(0)),
+            fetch_duration_sum_nanos: CachePadded::new(AtomicU64::new(0)),
+            fetch_duration_min_nanos: CachePadded::new(AtomicU64::new(u64::MAX)),
+            fetch_duration_max_nanos: CachePadded::new(AtomicU64::new(0)),
         }
     }
 
     fn snapshot(&self) -> CrawlStatsSnapshot {
+        let fetch_duration_samples = self.fetch_duration_samples.load(Ordering::Acquire);
+        let fetch_duration_sum_nanos = self.fetch_duration_sum_nanos.load(Ordering::Acquire);
+        let fetch_duration_min_nanos = self.fetch_duration_min_nanos.load(Ordering::Acquire);
+        let fetch_duration_max_nanos = self.fetch_duration_max_nanos.load(Ordering::Acquire);
+        let fetch_duration_avg_nanos = if fetch_duration_samples == 0 {
+            0
+        } else {
+            fetch_duration_sum_nanos / fetch_duration_samples
+        };
+
         CrawlStatsSnapshot {
             enqueued: self.enqueued.load(Ordering::Acquire),
             visited: self.visited.load(Ordering::Acquire),
@@ -164,11 +181,56 @@ impl CrawlStats {
             fetch_attempts: self.fetch_attempts.load(Ordering::Acquire),
             fetch_failures: self.fetch_failures.load(Ordering::Acquire),
             fetch_retries: self.fetch_retries.load(Ordering::Acquire),
+            fetch_duration_samples,
+            fetch_duration_sum_nanos,
+            fetch_duration_min_nanos: if fetch_duration_min_nanos == u64::MAX {
+                0
+            } else {
+                fetch_duration_min_nanos
+            },
+            fetch_duration_max_nanos,
+            fetch_duration_avg_nanos,
+        }
+    }
+
+    fn record_fetch_duration(&self, nanos: u64) {
+        self.fetch_duration_samples.fetch_add(1, Ordering::Relaxed);
+        self.fetch_duration_sum_nanos
+            .fetch_add(nanos, Ordering::Relaxed);
+
+        loop {
+            let previous_min = self.fetch_duration_min_nanos.load(Ordering::Acquire);
+            if nanos >= previous_min {
+                break;
+            }
+
+            if self
+                .fetch_duration_min_nanos
+                .compare_exchange(previous_min, nanos, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+
+        loop {
+            let previous_max = self.fetch_duration_max_nanos.load(Ordering::Acquire);
+            if nanos <= previous_max {
+                break;
+            }
+
+            if self
+                .fetch_duration_max_nanos
+                .compare_exchange(previous_max, nanos, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct CrawlStatsSnapshot {
     pub enqueued: u64,
     pub visited: u64,
@@ -181,6 +243,11 @@ pub struct CrawlStatsSnapshot {
     pub fetch_attempts: u64,
     pub fetch_failures: u64,
     pub fetch_retries: u64,
+    pub fetch_duration_samples: u64,
+    pub fetch_duration_sum_nanos: u64,
+    pub fetch_duration_min_nanos: u64,
+    pub fetch_duration_max_nanos: u64,
+    pub fetch_duration_avg_nanos: u64,
 }
 
 enum RequestDecision {
@@ -212,7 +279,7 @@ impl HttpFetcher {
             retry_policy,
         }
     }
-    
+
     fn resolve_links(&self, base_url: &str, body: &str) -> HashSet<String> {
         extract_links(base_url, body)
     }
@@ -224,7 +291,10 @@ impl HttpFetcher {
     fn backoff_with_jitter(&self, attempt: usize, url: &str) -> u64 {
         let attempts_minus_one = attempt as u64;
         let exponential = 1_u64 << attempt.min(12);
-        let base = self.retry_policy.base_delay_ms().saturating_mul(exponential);
+        let base = self
+            .retry_policy
+            .base_delay_ms()
+            .saturating_mul(exponential);
         let mut delay_ms = base.min(self.retry_policy.max_delay_ms());
 
         if delay_ms == 0 || self.retry_policy.jitter_percent() == 0 {
@@ -244,7 +314,9 @@ impl HttpFetcher {
         }
 
         let jitter = seed % (max_jitter + 1);
-        delay_ms = delay_ms.saturating_sub(max_jitter / 2).saturating_add(jitter);
+        delay_ms = delay_ms
+            .saturating_sub(max_jitter / 2)
+            .saturating_add(jitter);
         delay_ms.max(1)
     }
 }
@@ -379,7 +451,8 @@ impl WebCrawler {
             "Crawl complete in {elapsed_ms}ms: enqueued={enqueued}, visited={visited}, dispatched={dispatched}, \
             skipped_visited={skipped_visited}, skipped_depth={skipped_depth}, skipped_host={skipped_host}, \
             duplicates={duplicates}, discovered={discovered}, fetch_attempts={fetch_attempts}, \
-            fetch_failures={fetch_failures}, fetch_retries={fetch_retries}",
+            fetch_failures={fetch_failures}, fetch_retries={fetch_retries}, \
+            fetch_latency_avg_us={fetch_latency_avg_us}, fetch_latency_min_us={fetch_latency_min_us}, fetch_latency_max_us={fetch_latency_max_us}",
             elapsed_ms = elapsed_ms,
             enqueued = snapshot.enqueued,
             visited = snapshot.visited,
@@ -391,7 +464,10 @@ impl WebCrawler {
             discovered = snapshot.discovered_links,
             fetch_attempts = snapshot.fetch_attempts,
             fetch_failures = snapshot.fetch_failures,
-            fetch_retries = snapshot.fetch_retries
+            fetch_retries = snapshot.fetch_retries,
+            fetch_latency_avg_us = snapshot.fetch_duration_avg_nanos / 1_000,
+            fetch_latency_min_us = snapshot.fetch_duration_min_nanos / 1_000,
+            fetch_latency_max_us = snapshot.fetch_duration_max_nanos / 1_000
         );
 
         Ok(())
@@ -419,7 +495,9 @@ impl WebCrawler {
                     continue;
                 }
                 RequestDecision::SkipDepthLimit => {
-                    self.stats.skipped_depth_limit.fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .skipped_depth_limit
+                        .fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
             }
@@ -442,7 +520,9 @@ impl WebCrawler {
             return RequestDecision::SkipVisited;
         }
 
-        if self.config.max_depth_value() >= 0 && request.depth_value() > self.config.max_depth_value() {
+        if self.config.max_depth_value() >= 0
+            && request.depth_value() > self.config.max_depth_value()
+        {
             return RequestDecision::SkipDepthLimit;
         }
 
@@ -461,20 +541,26 @@ impl WebCrawler {
         );
 
         self.stats.fetch_attempts.fetch_add(1, Ordering::Relaxed);
+        let fetch_started_at = Instant::now();
         let links = match self.fetcher.fetch_and_parse_links(&request.url) {
             Ok(links) => links,
             Err(err) => {
-                self.stats
-                    .fetch_failures
-                    .fetch_add(1, Ordering::Relaxed);
+                let latency_nanos = fetch_started_at.elapsed().as_nanos() as u64;
+                self.stats.record_fetch_duration(latency_nanos);
+
+                self.stats.fetch_failures.fetch_add(1, Ordering::Relaxed);
                 let retries = err.attempts().saturating_sub(1) as u64;
                 if retries > 0 {
-                    self.stats.fetch_retries.fetch_add(retries, Ordering::Relaxed);
+                    self.stats
+                        .fetch_retries
+                        .fetch_add(retries, Ordering::Relaxed);
                 }
 
                 return;
             }
         };
+        let latency_nanos = fetch_started_at.elapsed().as_nanos() as u64;
+        self.stats.record_fetch_duration(latency_nanos);
 
         println!("Links found at {}:", request.url);
         for link in &links {
@@ -719,7 +805,10 @@ mod tests {
         let fetcher = HttpFetcher::with_retry_policy(RetryPolicy::new(4, 200, 5_000, 0));
 
         assert_eq!(fetcher.backoff_with_jitter(3, "https://example.com"), 1600);
-        assert_eq!(fetcher.backoff_with_jitter(12, "https://example.com"), 5_000);
+        assert_eq!(
+            fetcher.backoff_with_jitter(12, "https://example.com"),
+            5_000
+        );
     }
 
     #[test]
@@ -1209,15 +1298,21 @@ mod tests {
         .unwrap();
 
         assert!(matches!(
-            crawler.should_process(&CrawlRequest::new("https://example.com/v1", CrawlDepth::Depth0).unwrap()),
+            crawler.should_process(
+                &CrawlRequest::new("https://example.com/v1", CrawlDepth::Depth0).unwrap()
+            ),
             RequestDecision::SkipVisited
         ));
         assert!(matches!(
-            crawler.should_process(&CrawlRequest::new("https://example.com/v2", CrawlDepth::Depth1).unwrap()),
+            crawler.should_process(
+                &CrawlRequest::new("https://example.com/v2", CrawlDepth::Depth1).unwrap()
+            ),
             RequestDecision::Process
         ));
         assert!(matches!(
-            crawler.should_process(&CrawlRequest::new("https://example.com/v3", CrawlDepth::Depth2).unwrap()),
+            crawler.should_process(
+                &CrawlRequest::new("https://example.com/v3", CrawlDepth::Depth2).unwrap()
+            ),
             RequestDecision::SkipDepthLimit
         ));
     }

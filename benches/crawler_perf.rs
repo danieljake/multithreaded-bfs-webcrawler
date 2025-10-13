@@ -17,7 +17,9 @@ fn benchmark_backoff(c: &mut Criterion) {
     c.bench_function("compute_retry_backoff_millis", |bench| {
         bench.iter(|| {
             for attempt in 0..16usize {
-                black_box(fetcher.compute_retry_backoff_millis(attempt, "https://example.com/path"));
+                black_box(
+                    fetcher.compute_retry_backoff_millis(attempt, "https://example.com/path"),
+                );
             }
         })
     });
@@ -28,22 +30,36 @@ fn benchmark_link_extraction(c: &mut Criterion) {
     let body_small = synthetic_html(128);
     let body_large = synthetic_html(1_024);
 
-    group.bench_with_input(BenchmarkId::new("anchors", 128), &body_small, |bench, body| {
-        bench.iter(|| {
-            let links: HashSet<String> = extract_links(black_box("https://example.com/root"), black_box(body));
-            black_box(links);
-        })
-    });
+    group.bench_with_input(
+        BenchmarkId::new("anchors", 128),
+        &body_small,
+        |bench, body| {
+            bench.iter(|| {
+                let links: HashSet<String> =
+                    extract_links(black_box("https://example.com/root"), black_box(body));
+                black_box(links);
+            })
+        },
+    );
 
-    group.bench_with_input(BenchmarkId::new("anchors", 1_024), &body_large, |bench, body| {
-        bench.iter(|| {
-            let links: HashSet<String> = extract_links(black_box("https://example.com/root"), black_box(body));
-            black_box(links);
-        })
-    });
+    group.bench_with_input(
+        BenchmarkId::new("anchors", 1_024),
+        &body_large,
+        |bench, body| {
+            bench.iter(|| {
+                let links: HashSet<String> =
+                    extract_links(black_box("https://example.com/root"), black_box(body));
+                black_box(links);
+            })
+        },
+    );
 
     group.finish();
 }
 
-criterion_group!(crawler_benches, benchmark_backoff, benchmark_link_extraction);
+criterion_group!(
+    crawler_benches,
+    benchmark_backoff,
+    benchmark_link_extraction
+);
 criterion_main!(crawler_benches);

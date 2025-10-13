@@ -2,6 +2,10 @@ use bfs_webcrawler::{
     CrawlDepth, CrawlerConfig, CrawlerError, RateLimit, RetryPolicy, WebCrawler, WebCrawlerHandle,
 };
 use clap::Parser;
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Instant;
 
 #[derive(Parser)]
 #[command(name = "bfs-webcrawler")]
@@ -37,6 +41,10 @@ struct Cli {
     /// Retry jitter percentage (0..100).
     #[arg(long = "retry-jitter-percent", default_value = "20")]
     retry_jitter_percent: u64,
+
+    /// Write final crawl metrics as JSON to this path ("-" prints to stdout).
+    #[arg(long = "metrics-json")]
+    metrics_json: Option<PathBuf>,
 }
 
 #[cfg(not(test))]
@@ -75,8 +83,11 @@ fn run_with_args_and_factory(
         RateLimit::from_delay_millis(cli.rate_delay_ms)
     };
 
+    let start_url = cli.start_url;
+    let metrics_output = cli.metrics_json;
+    let started_at = Instant::now();
     let config = match CrawlerConfig::builder()
-        .start_url(cli.start_url)
+        .start_url(start_url.as_str())
         .max_depth(max_depth)
         .worker_count(cli.worker_count)
         .rate_limit(rate_limit)
@@ -107,6 +118,29 @@ fn run_with_args_and_factory(
         eprintln!("Crawler failed: {err}");
         return 1;
     }
+
+    if let Some(metrics_path) = metrics_output {
+        let elapsed_ms = started_at.elapsed().as_millis() as u64;
+        let snapshot = crawler.stats_snapshot();
+        let payload = serde_json::json!({
+            "status": "complete",
+            "start_url": start_url,
+            "elapsed_ms": elapsed_ms,
+            "stats": serde_json::to_value(snapshot).unwrap_or_default(),
+        });
+
+        if metrics_path.as_os_str() == "-" {
+            println!("{payload}");
+            return 0;
+        }
+
+        if let Err(err) = File::create(&metrics_path)
+            .and_then(|mut output| output.write_all(payload.to_string().as_bytes()))
+        {
+            eprintln!("Failed to write metrics JSON '{metrics_path:?}': {err}");
+            return 1;
+        }
+    }
     0
 }
 
@@ -116,9 +150,13 @@ mod tests {
     use bfs_webcrawler::{InMemoryURLRepository, LinkFetcher, TimeSource};
     use std::collections::HashSet;
     use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[derive(Clone)]
     struct PanickingFetcher;
+
+    #[derive(Clone)]
+    struct EmptyFetcher;
 
     #[derive(Clone)]
     struct NoopClock;
@@ -129,6 +167,15 @@ mod tests {
             _url: &str,
         ) -> Result<HashSet<String>, bfs_webcrawler::FetchError> {
             panic!("boom");
+        }
+    }
+
+    impl LinkFetcher for EmptyFetcher {
+        fn fetch_and_parse_links(
+            &self,
+            _url: &str,
+        ) -> Result<HashSet<String>, bfs_webcrawler::FetchError> {
+            Ok(HashSet::new())
         }
     }
 
@@ -220,5 +267,69 @@ mod tests {
             "0".to_string(),
         ];
         assert_eq!(run_with_args(&args), 0);
+    }
+
+    #[test]
+    fn run_writes_metrics_json_when_requested() {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |instant| instant.as_nanos());
+        let metrics_path = std::env::temp_dir().join(format!(
+            "bfs-webcrawler-metrics-{timestamp}-{}.json",
+            std::process::id()
+        ));
+
+        let args = vec![
+            "bfs-webcrawler".to_string(),
+            "https://example.com".to_string(),
+            "--depth".to_string(),
+            "0".to_string(),
+            "--rate-delay-ms".to_string(),
+            "0".to_string(),
+            "--metrics-json".to_string(),
+            metrics_path.to_string_lossy().to_string(),
+        ];
+
+        let code = run_with_args_and_factory(&args, |config| {
+            WebCrawler::with_components(
+                config,
+                Arc::new(InMemoryURLRepository::new()),
+                Arc::new(EmptyFetcher),
+                Arc::new(NoopClock),
+            )
+        });
+
+        assert_eq!(code, 0);
+        let payload =
+            std::fs::read_to_string(&metrics_path).expect("metrics JSON should be written");
+        assert!(payload.contains("\"status\":\"complete\""));
+        assert!(payload.contains("\"start_url\":\"https://example.com\""));
+        assert!(payload.contains("\"stats\""));
+        let _ = std::fs::remove_file(metrics_path);
+    }
+
+    #[test]
+    fn run_returns_error_when_metrics_json_path_is_invalid() {
+        let args = vec![
+            "bfs-webcrawler".to_string(),
+            "https://example.com".to_string(),
+            "--depth".to_string(),
+            "0".to_string(),
+            "--rate-delay-ms".to_string(),
+            "0".to_string(),
+            "--metrics-json".to_string(),
+            "/this/path/does/not/exist/bfs-webcrawler-metrics.json".to_string(),
+        ];
+
+        let code = run_with_args_and_factory(&args, |config| {
+            WebCrawler::with_components(
+                config,
+                Arc::new(InMemoryURLRepository::new()),
+                Arc::new(EmptyFetcher),
+                Arc::new(NoopClock),
+            )
+        });
+
+        assert_eq!(code, 1);
     }
 }
