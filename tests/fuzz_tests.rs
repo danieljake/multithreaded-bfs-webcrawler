@@ -1,21 +1,26 @@
 use bfs_webcrawler::{
-    extract_links, CrawlDepth, CrawlerConfig, InMemoryURLRepository, LinkFetcher, TimeSource,
+    extract_links, CrawlDepth, CrawlerConfig, FetchOutput, InMemoryURLRepository, LinkFetcher, TimeSource,
     WebCrawler, WebCrawlerHandle,
 };
 use proptest::prelude::*;
 use std::collections::HashSet;
 use std::sync::Arc;
 use url::Url;
+use async_trait::async_trait;
 
 #[derive(Clone)]
 struct EmptyFetcher;
 
+#[async_trait]
 impl LinkFetcher for EmptyFetcher {
-    fn fetch_and_parse_links(
+    async fn fetch_and_parse_links(
         &self,
         _url: &str,
-    ) -> Result<HashSet<String>, bfs_webcrawler::FetchError> {
-        Ok(HashSet::new())
+    ) -> Result<FetchOutput, bfs_webcrawler::FetchError> {
+        Ok(FetchOutput {
+            links: HashSet::new(),
+            attempts: 1,
+        })
     }
 }
 

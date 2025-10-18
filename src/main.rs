@@ -147,13 +147,14 @@ fn run_with_args_and_factory(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bfs_webcrawler::{InMemoryURLRepository, LinkFetcher, TimeSource};
+    use bfs_webcrawler::{FetchOutput, InMemoryURLRepository, LinkFetcher, TimeSource};
+    use async_trait::async_trait;
     use std::collections::HashSet;
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[derive(Clone)]
-    struct PanickingFetcher;
+    struct FailingFetcher;
 
     #[derive(Clone)]
     struct EmptyFetcher;
@@ -161,21 +162,31 @@ mod tests {
     #[derive(Clone)]
     struct NoopClock;
 
-    impl LinkFetcher for PanickingFetcher {
-        fn fetch_and_parse_links(
+    #[async_trait]
+    #[async_trait]
+    impl LinkFetcher for FailingFetcher {
+        async fn fetch_and_parse_links(
             &self,
             _url: &str,
-        ) -> Result<HashSet<String>, bfs_webcrawler::FetchError> {
-            panic!("boom");
+        ) -> Result<FetchOutput, bfs_webcrawler::FetchError> {
+            Err(bfs_webcrawler::FetchError::RetriesExhausted {
+                url: String::from("https://example.com"),
+                attempts: 1,
+                details: String::from("simulated failure"),
+            })
         }
     }
 
+    #[async_trait]
     impl LinkFetcher for EmptyFetcher {
-        fn fetch_and_parse_links(
+        async fn fetch_and_parse_links(
             &self,
             _url: &str,
-        ) -> Result<HashSet<String>, bfs_webcrawler::FetchError> {
-            Ok(HashSet::new())
+        ) -> Result<FetchOutput, bfs_webcrawler::FetchError> {
+            Ok(FetchOutput {
+                links: HashSet::new(),
+                attempts: 1,
+            })
         }
     }
 
@@ -232,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn run_returns_start_error_when_worker_panics() {
+    fn run_returns_success_when_worker_fetch_fails() {
         let args = vec![
             "bfs-webcrawler".to_string(),
             "https://example.com".to_string(),
@@ -248,12 +259,12 @@ mod tests {
             WebCrawler::with_components(
                 config,
                 Arc::new(InMemoryURLRepository::new()),
-                Arc::new(PanickingFetcher),
+                Arc::new(FailingFetcher),
                 Arc::new(NoopClock),
             )
         });
 
-        assert_eq!(code, 1);
+        assert_eq!(code, 0);
     }
 
     #[test]

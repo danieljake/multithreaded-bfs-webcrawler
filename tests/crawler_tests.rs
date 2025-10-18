@@ -1,11 +1,12 @@
 use bfs_webcrawler::{
-    CrawlDepth, CrawlerConfig, FetchError, InMemoryURLRepository, LinkFetcher, RateLimit,
+    CrawlDepth, CrawlerConfig, FetchError, FetchOutput, InMemoryURLRepository, LinkFetcher, RateLimit,
     TimeSource, WebCrawler, WebCrawlerHandle,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use async_trait::async_trait;
 
 struct FakeClock {
     now: AtomicU64,
@@ -45,17 +46,22 @@ struct GraphFetcher {
     graph: HashMap<String, HashSet<String>>,
 }
 
+#[async_trait]
 impl LinkFetcher for GraphFetcher {
-    fn fetch_and_parse_links(&self, url: &str) -> Result<HashSet<String>, FetchError> {
-        Ok(self.graph.get(url).cloned().unwrap_or_default())
+    async fn fetch_and_parse_links(&self, url: &str) -> Result<FetchOutput, FetchError> {
+        Ok(FetchOutput {
+            links: self.graph.get(url).cloned().unwrap_or_default(),
+            attempts: 1,
+        })
     }
 }
 
 #[derive(Clone)]
 struct FailingFetcher;
 
+#[async_trait]
 impl LinkFetcher for FailingFetcher {
-    fn fetch_and_parse_links(&self, _url: &str) -> Result<HashSet<String>, FetchError> {
+    async fn fetch_and_parse_links(&self, _url: &str) -> Result<FetchOutput, FetchError> {
         Err(FetchError::RetriesExhausted {
             url: String::from("https://example.com"),
             attempts: 3,
@@ -67,10 +73,14 @@ impl LinkFetcher for FailingFetcher {
 #[derive(Clone)]
 struct SleepingSuccessFetcher;
 
+#[async_trait]
 impl LinkFetcher for SleepingSuccessFetcher {
-    fn fetch_and_parse_links(&self, _url: &str) -> Result<HashSet<String>, FetchError> {
+    async fn fetch_and_parse_links(&self, _url: &str) -> Result<FetchOutput, FetchError> {
         std::thread::sleep(Duration::from_millis(1));
-        Ok(HashSet::new())
+        Ok(FetchOutput {
+            links: HashSet::new(),
+            attempts: 1,
+        })
     }
 }
 
@@ -234,7 +244,7 @@ fn crawler_records_fetch_failures_and_retries_in_metrics() -> Result<(), Box<dyn
     assert_eq!(stats.visited, 1);
     assert_eq!(stats.fetch_failures, 1);
     assert_eq!(stats.fetch_retries, 2);
-    assert_eq!(stats.fetch_attempts, 1);
+    assert_eq!(stats.fetch_attempts, 3);
 
     Ok(())
 }
