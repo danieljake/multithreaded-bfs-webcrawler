@@ -100,6 +100,29 @@ impl InMemoryURLRepository {
     pub fn seen_urls_size(&self) -> usize {
         self.seen_urls.len()
     }
+
+    pub fn restore_visited<I, S>(&self, urls: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        urls.into_iter()
+            .for_each(|url| self.mark_visited(url.as_ref()));
+    }
+
+    pub fn restore_seen<I, S>(&self, urls: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        urls.into_iter().for_each(|url| {
+            self.seen_urls.insert(url.as_ref().to_string());
+        });
+    }
+
+    pub fn seen_urls_snapshot(&self) -> Vec<String> {
+        self.seen_urls.iter().map(|entry| entry.key().clone()).collect()
+    }
 }
 
 impl Default for InMemoryURLRepository {

@@ -1,4 +1,6 @@
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum CrawlDepth {
     Unlimited,
     Depth0,
@@ -53,6 +55,7 @@ impl CrawlDepth {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Serialize, Deserialize)]
 pub struct CrawlRequest {
     pub url: String,
     pub depth: CrawlDepth,

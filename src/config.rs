@@ -99,6 +99,17 @@ pub struct CrawlerConfig {
     worker_count: usize,
     rate_limit: RateLimit,
     retry_policy: RetryPolicy,
+    user_agent: String,
+    from_header: Option<String>,
+    robots_enabled: bool,
+    domain_allowlist: Vec<String>,
+    domain_denylist: Vec<String>,
+    max_url_length: usize,
+    max_path_depth: usize,
+    checkpoint_path: Option<String>,
+    resume_from_checkpoint: bool,
+    checkpoint_every: usize,
+    metrics_listen: Option<String>,
 }
 
 impl CrawlerConfig {
@@ -133,6 +144,50 @@ impl CrawlerConfig {
     pub fn retry_policy(&self) -> RetryPolicy {
         self.retry_policy
     }
+
+    pub fn user_agent(&self) -> &str {
+        &self.user_agent
+    }
+
+    pub fn from_header(&self) -> Option<&str> {
+        self.from_header.as_deref()
+    }
+
+    pub fn robots_enabled(&self) -> bool {
+        self.robots_enabled
+    }
+
+    pub fn domain_allowlist(&self) -> &[String] {
+        &self.domain_allowlist
+    }
+
+    pub fn domain_denylist(&self) -> &[String] {
+        &self.domain_denylist
+    }
+
+    pub fn max_url_length(&self) -> usize {
+        self.max_url_length
+    }
+
+    pub fn max_path_depth(&self) -> usize {
+        self.max_path_depth
+    }
+
+    pub fn checkpoint_path(&self) -> Option<&str> {
+        self.checkpoint_path.as_deref()
+    }
+
+    pub fn resume_from_checkpoint(&self) -> bool {
+        self.resume_from_checkpoint
+    }
+
+    pub fn checkpoint_every(&self) -> usize {
+        self.checkpoint_every
+    }
+
+    pub fn metrics_listen(&self) -> Option<&str> {
+        self.metrics_listen.as_deref()
+    }
 }
 
 pub struct CrawlerConfigBuilder {
@@ -141,6 +196,17 @@ pub struct CrawlerConfigBuilder {
     worker_count: usize,
     rate_limit: RateLimit,
     retry_policy: RetryPolicy,
+    user_agent: String,
+    from_header: Option<String>,
+    robots_enabled: bool,
+    domain_allowlist: Vec<String>,
+    domain_denylist: Vec<String>,
+    max_url_length: usize,
+    max_path_depth: usize,
+    checkpoint_path: Option<String>,
+    resume_from_checkpoint: bool,
+    checkpoint_every: usize,
+    metrics_listen: Option<String>,
 }
 
 impl CrawlerConfigBuilder {
@@ -169,6 +235,61 @@ impl CrawlerConfigBuilder {
         self
     }
 
+    pub fn user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = user_agent.into();
+        self
+    }
+
+    pub fn from_header(mut self, from_header: impl Into<String>) -> Self {
+        self.from_header = Some(from_header.into());
+        self
+    }
+
+    pub fn robots_enabled(mut self, robots_enabled: bool) -> Self {
+        self.robots_enabled = robots_enabled;
+        self
+    }
+
+    pub fn domain_allowlist(mut self, domain_allowlist: Vec<String>) -> Self {
+        self.domain_allowlist = domain_allowlist;
+        self
+    }
+
+    pub fn domain_denylist(mut self, domain_denylist: Vec<String>) -> Self {
+        self.domain_denylist = domain_denylist;
+        self
+    }
+
+    pub fn max_url_length(mut self, max_url_length: usize) -> Self {
+        self.max_url_length = max_url_length;
+        self
+    }
+
+    pub fn max_path_depth(mut self, max_path_depth: usize) -> Self {
+        self.max_path_depth = max_path_depth;
+        self
+    }
+
+    pub fn checkpoint_path(mut self, checkpoint_path: impl Into<String>) -> Self {
+        self.checkpoint_path = Some(checkpoint_path.into());
+        self
+    }
+
+    pub fn checkpoint_every(mut self, checkpoint_every: usize) -> Self {
+        self.checkpoint_every = checkpoint_every;
+        self
+    }
+
+    pub fn resume_from_checkpoint(mut self, resume_from_checkpoint: bool) -> Self {
+        self.resume_from_checkpoint = resume_from_checkpoint;
+        self
+    }
+
+    pub fn metrics_listen(mut self, metrics_listen: impl Into<String>) -> Self {
+        self.metrics_listen = Some(metrics_listen.into());
+        self
+    }
+
     pub fn build(self) -> Result<CrawlerConfig, &'static str> {
         let start_url = self.start_url.ok_or("start_url must be provided")?;
 
@@ -182,6 +303,21 @@ impl CrawlerConfigBuilder {
             worker_count: self.worker_count,
             rate_limit: self.rate_limit,
             retry_policy: self.retry_policy,
+            user_agent: if self.user_agent.is_empty() {
+                String::from("bfs-webcrawler-rs/0.1 (+https://github.com)")
+            } else {
+                self.user_agent
+            },
+            from_header: self.from_header,
+            robots_enabled: self.robots_enabled,
+            domain_allowlist: self.domain_allowlist,
+            domain_denylist: self.domain_denylist,
+            max_url_length: self.max_url_length,
+            max_path_depth: self.max_path_depth,
+            checkpoint_path: self.checkpoint_path,
+            resume_from_checkpoint: self.resume_from_checkpoint,
+            checkpoint_every: self.checkpoint_every.max(1),
+            metrics_listen: self.metrics_listen,
         })
     }
 }
@@ -194,6 +330,17 @@ impl Default for CrawlerConfigBuilder {
             worker_count: num_cpus::get(),
             rate_limit: RateLimit::OnePerSecond,
             retry_policy: RetryPolicy::default(),
+            user_agent: String::new(),
+            from_header: None,
+            robots_enabled: true,
+            domain_allowlist: Vec::new(),
+            domain_denylist: Vec::new(),
+            max_url_length: 2048,
+            max_path_depth: 32,
+            checkpoint_path: None,
+            resume_from_checkpoint: false,
+            checkpoint_every: 64,
+            metrics_listen: None,
         }
     }
 }
