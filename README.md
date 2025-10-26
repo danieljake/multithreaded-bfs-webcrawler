@@ -152,6 +152,19 @@ Benchmarks cover:
 - deterministic retry delay computation under jitter/backoff settings
 - link extraction throughput across small and large synthetic HTML payloads
 
+## Recent Commit Snapshot
+
+- `ffe80ea` — Expand crawler configuration and repository checkpoint APIs
+- `5501128` — Fix crawler async flow and verify sqlite checkpointing
+- `2666a31` — Harden metrics output and observability polish
+- `35cac62` — Add fuzz-style URL properties and performance benchmarks
+- `3d4fc75` — Resolve FetchError and stats cloning compile regressions
+- `d425884` — Add deterministic retry backoff tests and observability docs
+- `fba39a2` — Add retry-aware fetch and crawl telemetry
+- `020eb13` — Harden entrypoint tests and architecture docs
+- `bb6b2fe` — Add license, docs, and enforced pre-commit quality gate
+- `c9702bb` — Add full cargo fmt/clippy/test pipeline
+
 ## Git hooks
 
 Install local hooks (run once per clone):
@@ -166,7 +179,20 @@ The hook blocks commits until format, clippy, and tests pass.
 
 See `.github/workflows/ci.yml`. It runs:
 
-- `cargo fmt -- --check`
-- `cargo clippy --all-targets --all-features -- -D warnings`
-- `cargo test`
+- `./scripts/ci-check.sh`
 - `cargo build --release`
+
+### Local one-command CI parity
+
+```bash
+./scripts/ci-check.sh
+```
+
+This executes the same checks used by CI:
+
+```bash
+cargo fmt --manifest-path Cargo.toml --all -- --check
+cargo clippy --manifest-path Cargo.toml --all-targets --all-features -- -D warnings
+cargo check --manifest-path Cargo.toml --all-targets --all-features
+cargo test --manifest-path Cargo.toml --all-targets --all-features
+```

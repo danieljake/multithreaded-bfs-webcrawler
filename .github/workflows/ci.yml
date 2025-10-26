@@ -30,14 +30,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Enforce formatting
-        run: cargo fmt --manifest-path Cargo.toml -- --check
-
-      - name: Run clippy
-        run: cargo clippy --manifest-path Cargo.toml --all-targets --all-features -- -D warnings
-
-      - name: Run tests
-        run: cargo test --manifest-path Cargo.toml
+      - name: Run CI quality gate
+        run: ./scripts/ci-check.sh
 
       - name: Run release build
         run: cargo build --release --manifest-path Cargo.toml
