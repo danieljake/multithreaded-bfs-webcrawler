@@ -1,3 +1,4 @@
+use crate::config::RetryPolicy;
 use crate::model::{CrawlDepth, CrawlRequest};
 use crate::repository::InMemoryURLRepository;
 use async_trait::async_trait;
@@ -6,8 +7,8 @@ use dashmap::{DashMap, DashSet};
 use once_cell::sync::Lazy;
 use reqwest::header::{HeaderMap, HeaderValue, FROM, USER_AGENT};
 use reqwest::{Client, ClientBuilder, StatusCode};
-use scraper::{Html, Selector};
 use rusqlite::{params, Connection, Row};
+use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -25,7 +26,6 @@ use tokio::task::JoinSet;
 use tokio::time::sleep;
 use tracing::{debug, error, info};
 use url::{form_urlencoded, Url};
-use crate::config::RetryPolicy;
 
 #[derive(Debug, Error)]
 pub enum CrawlerError {
@@ -337,7 +337,8 @@ impl CrawlStats {
 
     fn record_fetch_duration(&self, nanos: u64) {
         self.fetch_duration_samples.fetch_add(1, Ordering::Relaxed);
-        self.fetch_duration_sum_nanos.fetch_add(nanos, Ordering::Relaxed);
+        self.fetch_duration_sum_nanos
+            .fetch_add(nanos, Ordering::Relaxed);
 
         let mut previous_min = self.fetch_duration_min_nanos.load(Ordering::Acquire);
         while nanos < previous_min
@@ -361,9 +362,10 @@ impl CrawlStats {
     }
 
     fn record_host_latency(&self, host: &str, nanos: u64) {
-        let entry = self.host_latency.entry(host.to_string()).or_insert_with(|| {
-            HostLatencyCell::new()
-        });
+        let entry = self
+            .host_latency
+            .entry(host.to_string())
+            .or_insert_with(HostLatencyCell::new);
         entry.record(nanos);
     }
 }
@@ -455,7 +457,10 @@ impl HttpFetcher {
 
     pub fn compute_retry_backoff_millis(&self, attempt: usize, _url: &str) -> u64 {
         let clamped_attempt = attempt.min(12);
-        let base = self.retry_policy.base_delay_ms().saturating_mul(1_u64 << clamped_attempt);
+        let base = self
+            .retry_policy
+            .base_delay_ms()
+            .saturating_mul(1_u64 << clamped_attempt);
         let delay = base.min(self.retry_policy.max_delay_ms());
         if self.retry_policy.jitter_percent() == 0 {
             return delay;
@@ -465,9 +470,12 @@ impl HttpFetcher {
         if jitter_span == 0 {
             return delay;
         }
-        let salt = self.retry_policy.jitter_percent() as u64 + 17 * clamped_attempt as u64;
+        let salt = self.retry_policy.jitter_percent() + 17 * clamped_attempt as u64;
         let jitter = salt % (jitter_span + 1);
-        delay.saturating_sub(jitter_span / 2).saturating_add(jitter).max(1)
+        delay
+            .saturating_sub(jitter_span / 2)
+            .saturating_add(jitter)
+            .max(1)
     }
 
     fn body_from_response_bytes(bytes: &[u8]) -> String {
@@ -551,23 +559,12 @@ impl LinkFetcher for HttpFetcher {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct RobotsPolicy {
     disallow: Vec<String>,
     allow: Vec<String>,
     crawl_delay_ms: Option<u64>,
     sitemap_urls: Vec<String>,
-}
-
-impl Default for RobotsPolicy {
-    fn default() -> Self {
-        Self {
-            disallow: Vec::new(),
-            allow: Vec::new(),
-            crawl_delay_ms: None,
-            sitemap_urls: Vec::new(),
-        }
-    }
 }
 
 impl RobotsPolicy {
@@ -660,10 +657,7 @@ fn parse_robots_file(body: &str, requested_user_agent: &str) -> RobotsPolicy {
                 if let Ok(seconds) = value.parse::<f64>() {
                     let millis = (seconds * 1000.0) as u64;
                     for agent in &active {
-                        policy
-                            .entry(agent.to_string())
-                            .or_default()
-                            .crawl_delay_ms = Some(millis);
+                        policy.entry(agent.to_string()).or_default().crawl_delay_ms = Some(millis);
                     }
                 }
             }
@@ -695,7 +689,7 @@ fn canonicalize_path_rule(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    Some(String::from(if trimmed.ends_with('*') { trimmed } else { trimmed }))
+    Some(trimmed.to_string())
 }
 
 pub fn extract_links(base_url: &str, body: &str) -> HashSet<String> {
@@ -709,7 +703,11 @@ pub fn extract_links(base_url: &str, body: &str) -> HashSet<String> {
     let mut anchors = 0usize;
     for element in document.select(&ANCHOR_SELECTOR) {
         anchors += 1;
-        let rel = element.value().attr("rel").unwrap_or_default().to_ascii_lowercase();
+        let rel = element
+            .value()
+            .attr("rel")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         if rel.split_whitespace().any(|token| {
             NOFOLLOW_TOKEN
                 .iter()
@@ -768,7 +766,8 @@ pub fn canonicalize_absolute_url(candidate: &Url) -> Option<String> {
     url.set_host(Some(&host.to_ascii_lowercase())).ok()?;
 
     if let Some(port) = url.port() {
-        let remove = (url.scheme() == "http" && port == 80) || (url.scheme() == "https" && port == 443);
+        let remove =
+            (url.scheme() == "http" && port == 80) || (url.scheme() == "https" && port == 443);
         if remove {
             let _ = url.set_port(None);
         }
@@ -783,7 +782,7 @@ pub fn canonicalize_absolute_url(candidate: &Url) -> Option<String> {
     if path.is_empty() {
         path.push('/');
     }
-    let _ = url.set_path(&path);
+    url.set_path(&path);
 
     if url.query().is_some() {
         let mut pairs = Vec::<(String, String)>::new();
@@ -946,12 +945,17 @@ impl WebCrawler {
     async fn run_crawl(self: Arc<Self>) -> Result<(), CrawlerError> {
         let mut frontier = self.load_frontier().await?;
         if frontier.is_empty() {
-            let start = match canonicalize_absolute_url(&Url::parse(self.config.start_url()).map_err(|_| {
-                CrawlerError::InvalidStartUrl(self.config.start_url().to_string())
-            })?) {
-                Some(url) => url,
-                None => return Err(CrawlerError::InvalidStartUrl(self.config.start_url().to_string())),
-            };
+            let start =
+                match canonicalize_absolute_url(&Url::parse(self.config.start_url()).map_err(
+                    |_| CrawlerError::InvalidStartUrl(self.config.start_url().to_string()),
+                )?) {
+                    Some(url) => url,
+                    None => {
+                        return Err(CrawlerError::InvalidStartUrl(
+                            self.config.start_url().to_string(),
+                        ))
+                    }
+                };
             let request = CrawlRequest::new(start, CrawlDepth::Depth0)
                 .map_err(|_| CrawlerError::InvalidStartUrl(self.config.start_url().to_string()))?;
             frontier.push_back(request);
@@ -968,7 +972,9 @@ impl WebCrawler {
                 break;
             };
             let current_depth = front.depth_value();
-            if !self.config.max_depth().is_unlimited() && current_depth > self.config.max_depth_value() {
+            if !self.config.max_depth().is_unlimited()
+                && current_depth > self.config.max_depth_value()
+            {
                 break;
             }
 
@@ -996,9 +1002,7 @@ impl WebCrawler {
                 match self.should_process(&request) {
                     RequestDecision::Process => {}
                     RequestDecision::SkipVisited => {
-                        self.stats
-                            .skipped_visited
-                            .fetch_add(1, Ordering::Relaxed);
+                        self.stats.skipped_visited.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     RequestDecision::SkipDepthLimit => {
@@ -1016,20 +1020,19 @@ impl WebCrawler {
                 }
 
                 self.stats.dispatched.fetch_add(1, Ordering::Relaxed);
-                self.stats.in_flight_requests.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .in_flight_requests
+                    .fetch_add(1, Ordering::Relaxed);
                 let crawler = self.clone();
                 let semaphore = Arc::clone(&self.fetch_semaphore);
-                let request = request;
                 join_set.spawn(async move {
-                    let permit = semaphore
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| FetchError::ParseFailed {
+                    let permit = semaphore.clone().acquire_owned().await.map_err(|_| {
+                        FetchError::ParseFailed {
                             url: request.url.clone(),
                             attempts: 1,
                             details: String::from("task cancelled"),
-                        })?;
+                        }
+                    })?;
                     let output = crawler.process_request(request).await;
                     drop(permit);
                     output
@@ -1056,10 +1059,7 @@ impl WebCrawler {
             }
 
             for request in next_layer {
-                if self
-                    .config
-                    .max_depth()
-                    .is_unlimited()
+                if self.config.max_depth().is_unlimited()
                     || request.depth_value() <= self.config.max_depth_value()
                 {
                     frontier.push_back(request);
@@ -1074,9 +1074,10 @@ impl WebCrawler {
             completed_depth = current_depth;
         }
 
-        let snapshot = self
-            .stats
-            .snapshot(self.started_at_nanos.load(Ordering::Acquire), self.time_source.now_nanos());
+        let snapshot = self.stats.snapshot(
+            self.started_at_nanos.load(Ordering::Acquire),
+            self.time_source.now_nanos(),
+        );
         info!(
             completed_depth = completed_depth,
             enqueued = snapshot.enqueued,
@@ -1103,7 +1104,10 @@ impl WebCrawler {
         Ok(())
     }
 
-    async fn process_request(self: &Arc<Self>, request: CrawlRequest) -> Result<Vec<CrawlRequest>, FetchError> {
+    async fn process_request(
+        self: &Arc<Self>,
+        request: CrawlRequest,
+    ) -> Result<Vec<CrawlRequest>, FetchError> {
         if self.cancelled.load(Ordering::Acquire) {
             return Ok(Vec::new());
         }
@@ -1119,8 +1123,12 @@ impl WebCrawler {
             Ok(fetched) => fetched,
             Err(error) => {
                 let attempts = error.attempts().max(1) as u64;
-                self.stats.fetch_attempts.fetch_add(attempts, Ordering::Relaxed);
-                self.stats.fetch_retries.fetch_add(attempts.saturating_sub(1), Ordering::Relaxed);
+                self.stats
+                    .fetch_attempts
+                    .fetch_add(attempts, Ordering::Relaxed);
+                self.stats
+                    .fetch_retries
+                    .fetch_add(attempts.saturating_sub(1), Ordering::Relaxed);
                 self.stats.fetch_failures.fetch_add(1, Ordering::Relaxed);
                 return Err(error);
             }
@@ -1131,7 +1139,9 @@ impl WebCrawler {
             .fetch_add(fetched.attempts.max(1) as u64, Ordering::Relaxed);
         let extra_retries = fetched.attempts.saturating_sub(1) as u64;
         if extra_retries > 0 {
-            self.stats.fetch_retries.fetch_add(extra_retries, Ordering::Relaxed);
+            self.stats
+                .fetch_retries
+                .fetch_add(extra_retries, Ordering::Relaxed);
         }
 
         let policy = if self.config.robots_enabled() {
@@ -1155,7 +1165,8 @@ impl WebCrawler {
                 continue;
             }
 
-            if !self.config.max_depth().is_unlimited() && next_depth.value() > self.config.max_depth_value()
+            if !self.config.max_depth().is_unlimited()
+                && next_depth.value() > self.config.max_depth_value()
             {
                 continue;
             }
@@ -1170,7 +1181,7 @@ impl WebCrawler {
                 continue;
             };
 
-            if !policy.is_allowed_path(&parsed.path()) {
+            if !policy.is_allowed_path(parsed.path()) {
                 self.stats
                     .skipped_host_filter
                     .fetch_add(1, Ordering::Relaxed);
@@ -1180,14 +1191,10 @@ impl WebCrawler {
             match CrawlRequest::new(url, next_depth) {
                 Ok(next_request) => {
                     if self.repository.add_to_queue(next_request.clone()) {
-                        self.stats
-                            .discovered_links
-                            .fetch_add(1, Ordering::Relaxed);
+                        self.stats.discovered_links.fetch_add(1, Ordering::Relaxed);
                         discovered.push(next_request);
                     } else {
-                        self.stats
-                            .duplicate_links
-                            .fetch_add(1, Ordering::Relaxed);
+                        self.stats.duplicate_links.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 Err(_) => {
@@ -1205,14 +1212,10 @@ impl WebCrawler {
                         if self.is_link_allowed(&url) {
                             if let Ok(next_request) = CrawlRequest::new(url.clone(), next_depth) {
                                 if self.repository.add_to_queue(next_request.clone()) {
-                                    self.stats
-                                        .discovered_links
-                                        .fetch_add(1, Ordering::Relaxed);
+                                    self.stats.discovered_links.fetch_add(1, Ordering::Relaxed);
                                     discovered.push(next_request);
                                 } else {
-                                    self.stats
-                                        .duplicate_links
-                                        .fetch_add(1, Ordering::Relaxed);
+                                    self.stats.duplicate_links.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                         }
@@ -1296,9 +1299,7 @@ impl WebCrawler {
     }
 
     fn domain_is_allowed(&self, host: &str) -> bool {
-        if !self.config.domain_allowlist().is_empty()
-            && !self.host_matches_allowlist(host)
-        {
+        if !self.config.domain_allowlist().is_empty() && !self.host_matches_allowlist(host) {
             return false;
         }
         if self.config.domain_allowlist().is_empty() {
@@ -1342,9 +1343,7 @@ impl WebCrawler {
                 .tcp_connection_attempts
                 .fetch_add(1, Ordering::Relaxed);
         }
-        self.stats
-            .dns_lookups
-            .fetch_add(1, Ordering::Relaxed);
+        self.stats.dns_lookups.fetch_add(1, Ordering::Relaxed);
     }
 
     fn should_rate_limit(&self) -> bool {
@@ -1356,11 +1355,13 @@ impl WebCrawler {
             return Ok(());
         }
 
-        let host = self.extract_host(url).map_err(|_| FetchError::ParseFailed {
-            url: url.to_string(),
-            attempts: 1,
-            details: String::from("cannot determine host for rate limit"),
-        })?;
+        let host = self
+            .extract_host(url)
+            .map_err(|_| FetchError::ParseFailed {
+                url: url.to_string(),
+                attempts: 1,
+                details: String::from("cannot determine host for rate limit"),
+            })?;
 
         let mut minimum_millis = self.config.delay_between_requests();
         if self.config.robots_enabled() {
@@ -1381,9 +1382,10 @@ impl WebCrawler {
         let minimum_nanos = (minimum_millis as u64).saturating_mul(1_000_000);
         let mut now = self.time_source.now_nanos();
         loop {
-            let entry = self.last_request_time.entry(host.clone()).or_insert_with(|| {
-                CachePadded::new(AtomicU64::new(0))
-            });
+            let entry = self
+                .last_request_time
+                .entry(host.clone())
+                .or_insert_with(|| CachePadded::new(AtomicU64::new(0)));
             let previous = entry.value().load(Ordering::Acquire);
             if previous == 0 {
                 entry.store(now, Ordering::Release);
@@ -1404,7 +1406,10 @@ impl WebCrawler {
         if !self.config.robots_enabled() {
             return RobotsPolicy::default();
         }
-        let host = match Url::parse(url).ok().and_then(|uri| uri.host_str().map(str::to_string)) {
+        let host = match Url::parse(url)
+            .ok()
+            .and_then(|uri| uri.host_str().map(str::to_string))
+        {
             Some(host) => host.to_ascii_lowercase(),
             None => return RobotsPolicy::default(),
         };
@@ -1416,7 +1421,9 @@ impl WebCrawler {
         let robots_url = format!("https://{host}/robots.txt");
         let policy = match self.fetcher.fetch_text(&robots_url).await {
             Ok(body) => {
-                self.stats.tcp_connection_attempts.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .tcp_connection_attempts
+                    .fetch_add(1, Ordering::Relaxed);
                 parse_robots_file(&body.body, self.config.user_agent())
             }
             Err(_) => RobotsPolicy::default(),
@@ -1439,7 +1446,9 @@ impl WebCrawler {
             let Ok(body) = self.fetcher.fetch_text(&sitemap).await else {
                 continue;
             };
-            self.stats.tcp_connection_attempts.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .tcp_connection_attempts
+                .fetch_add(1, Ordering::Relaxed);
             urls.extend(parse_sitemap_index(&body.body).into_iter());
         }
         urls
@@ -1462,8 +1471,10 @@ impl WebCrawler {
     }
 
     pub fn stats_snapshot(&self) -> CrawlStatsSnapshot {
-        self.stats
-            .snapshot(self.started_at_nanos.load(Ordering::Acquire), self.time_source.now_nanos())
+        self.stats.snapshot(
+            self.started_at_nanos.load(Ordering::Acquire),
+            self.time_source.now_nanos(),
+        )
     }
 
     pub fn cancel(&self) {
@@ -1485,9 +1496,10 @@ impl WebCrawler {
                 let payload = fs::read_to_string(path).map_err(|err| {
                     CrawlerError::Runtime(format!("failed to read checkpoint file: {err}"))
                 })?;
-                let checkpoint: FrontierCheckpoint = serde_json::from_str(&payload).map_err(|err| {
-                    CrawlerError::Runtime(format!("invalid checkpoint format: {err}"))
-                })?;
+                let checkpoint: FrontierCheckpoint =
+                    serde_json::from_str(&payload).map_err(|err| {
+                        CrawlerError::Runtime(format!("invalid checkpoint format: {err}"))
+                    })?;
 
                 self.repository.restore_visited(checkpoint.visited);
                 self.repository.restore_seen(checkpoint.seen);
@@ -1591,8 +1603,8 @@ impl WebCrawler {
             .map_err(|err| CrawlerError::Runtime(format!("failed to iterate frontier: {err}")))?;
         let mut frontier = VecDeque::new();
         for row in rows.by_ref() {
-            let (depth, url) = row
-                .map_err(|err| CrawlerError::Runtime(format!("invalid frontier row: {err}")))?;
+            let (depth, url) =
+                row.map_err(|err| CrawlerError::Runtime(format!("invalid frontier row: {err}")))?;
             let depth = CrawlDepth::from_value(depth)
                 .map_err(|_| CrawlerError::Runtime(String::from("invalid depth in frontier")))?;
             frontier.push_back(CrawlRequest::new(url, depth).map_err(|err| {
@@ -1612,9 +1624,9 @@ impl WebCrawler {
             .map_err(|err| CrawlerError::Runtime(format!("failed to iterate {table}: {err}")))?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(|err| {
-                CrawlerError::Runtime(format!("invalid {table} row: {err}"))
-            })?);
+            out.push(
+                row.map_err(|err| CrawlerError::Runtime(format!("invalid {table} row: {err}")))?,
+            );
         }
         Ok(out)
     }
@@ -1624,8 +1636,9 @@ impl WebCrawler {
         path: &str,
         checkpoint: &FrontierCheckpoint,
     ) -> Result<(), CrawlerError> {
-        let mut conn = Connection::open(path)
-            .map_err(|err| CrawlerError::Runtime(format!("failed to open sqlite checkpoint: {err}")))?;
+        let mut conn = Connection::open(path).map_err(|err| {
+            CrawlerError::Runtime(format!("failed to open sqlite checkpoint: {err}"))
+        })?;
         self.initialize_sqlite_frontier_schema(&conn)?;
 
         let tx = conn
@@ -1660,29 +1673,30 @@ impl WebCrawler {
         }
 
         {
-            let mut visited_insert = tx
-                .prepare("INSERT INTO visited(url) VALUES(?1)")
-                .map_err(|err| {
-                    CrawlerError::Runtime(format!("failed to prepare visited insert: {err}"))
-                })?;
+            let mut visited_insert =
+                tx.prepare("INSERT INTO visited(url) VALUES(?1)")
+                    .map_err(|err| {
+                        CrawlerError::Runtime(format!("failed to prepare visited insert: {err}"))
+                    })?;
             for url in &checkpoint.visited {
                 let _ = visited_insert.execute(params![url]);
             }
         }
 
         {
-            let mut seen_insert = tx
-                .prepare("INSERT INTO seen(url) VALUES(?1)")
-                .map_err(|err| {
-                    CrawlerError::Runtime(format!("failed to prepare seen insert: {err}"))
-                })?;
+            let mut seen_insert =
+                tx.prepare("INSERT INTO seen(url) VALUES(?1)")
+                    .map_err(|err| {
+                        CrawlerError::Runtime(format!("failed to prepare seen insert: {err}"))
+                    })?;
             for url in &checkpoint.seen {
                 let _ = seen_insert.execute(params![url]);
             }
         }
 
-        tx.commit()
-            .map_err(|err| CrawlerError::Runtime(format!("failed to commit sqlite checkpoint: {err}")))?;
+        tx.commit().map_err(|err| {
+            CrawlerError::Runtime(format!("failed to commit sqlite checkpoint: {err}"))
+        })?;
         Ok(())
     }
 
@@ -1736,7 +1750,10 @@ impl WebCrawler {
             format!("bfs_dedupe_ratio {}", snapshot.dedupe_ratio),
             format!("bfs_error_rate {}", snapshot.error_rate),
             format!("bfs_dns_lookups {}", snapshot.dns_lookups),
-            format!("bfs_tcp_connection_attempts {}", snapshot.tcp_connection_attempts),
+            format!(
+                "bfs_tcp_connection_attempts {}",
+                snapshot.tcp_connection_attempts
+            ),
             format!(
                 "bfs_fetch_duration_min_nanos {}",
                 snapshot.fetch_duration_min_nanos
@@ -1749,7 +1766,10 @@ impl WebCrawler {
                 "bfs_fetch_duration_avg_nanos {}",
                 snapshot.fetch_duration_avg_nanos
             ),
-            format!("bfs_throughput_per_second {}", snapshot.throughput_per_second),
+            format!(
+                "bfs_throughput_per_second {}",
+                snapshot.throughput_per_second
+            ),
         ];
 
         for host in &snapshot.host_latency {
@@ -1883,7 +1903,8 @@ mod tests {
         )
         .unwrap();
 
-        let request = CrawlRequest::new("https://example.com/roundtrip-root", CrawlDepth::Depth0).unwrap();
+        let request =
+            CrawlRequest::new("https://example.com/roundtrip-root", CrawlDepth::Depth0).unwrap();
         let checkpoint = FrontierCheckpoint {
             version: 1,
             completed_depth: 0,
@@ -1893,7 +1914,10 @@ mod tests {
         };
 
         crawler
-            .save_sqlite_checkpoint(path.to_str().expect("checkpoint path must be valid"), &checkpoint)
+            .save_sqlite_checkpoint(
+                path.to_str().expect("checkpoint path must be valid"),
+                &checkpoint,
+            )
             .expect("sqlite checkpoint should persist");
 
         let loaded = tokio::runtime::Builder::new_current_thread()
@@ -1905,8 +1929,14 @@ mod tests {
 
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].url, request.url);
-        assert_eq!(crawler.repository.seen_urls_snapshot(), vec![request.url.clone()]);
-        assert!(crawler.repository.visited_urls_snapshot().contains(&request.url));
+        assert_eq!(
+            crawler.repository.seen_urls_snapshot(),
+            vec![request.url.clone()]
+        );
+        assert!(crawler
+            .repository
+            .visited_urls_snapshot()
+            .contains(&request.url));
         assert!(path.exists());
         let _ = std::fs::remove_file(path);
     }

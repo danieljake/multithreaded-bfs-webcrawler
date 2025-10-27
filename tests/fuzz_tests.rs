@@ -1,12 +1,12 @@
+use async_trait::async_trait;
 use bfs_webcrawler::{
-    extract_links, CrawlDepth, CrawlerConfig, FetchOutput, InMemoryURLRepository, LinkFetcher, TimeSource,
-    WebCrawler, WebCrawlerHandle,
+    extract_links, CrawlDepth, CrawlerConfig, FetchOutput, InMemoryURLRepository, LinkFetcher,
+    TimeSource, WebCrawler, WebCrawlerHandle,
 };
 use proptest::prelude::*;
 use std::collections::HashSet;
 use std::sync::Arc;
 use url::Url;
-use async_trait::async_trait;
 
 #[derive(Clone)]
 struct EmptyFetcher;

@@ -147,8 +147,8 @@ fn run_with_args_and_factory(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bfs_webcrawler::{FetchOutput, InMemoryURLRepository, LinkFetcher, TimeSource};
     use async_trait::async_trait;
+    use bfs_webcrawler::{FetchOutput, InMemoryURLRepository, LinkFetcher, TimeSource};
     use std::collections::HashSet;
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};

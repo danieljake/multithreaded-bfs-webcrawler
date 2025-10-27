@@ -54,8 +54,7 @@ impl CrawlDepth {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CrawlRequest {
     pub url: String,
     pub depth: CrawlDepth,

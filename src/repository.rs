@@ -121,7 +121,10 @@ impl InMemoryURLRepository {
     }
 
     pub fn seen_urls_snapshot(&self) -> Vec<String> {
-        self.seen_urls.iter().map(|entry| entry.key().clone()).collect()
+        self.seen_urls
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect()
     }
 }
 
