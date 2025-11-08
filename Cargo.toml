@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "High-performance BFS webcrawler implemented in Rust"
 license = "MIT"
-authors = ["danieljake"]
+authors = ["Daniel Jake <danieljake@users.noreply.github.com>"]
 
 [dependencies]
 async-trait = "0.1.85"

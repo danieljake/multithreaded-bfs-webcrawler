@@ -31,6 +31,7 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Run CI quality gate
+        # Local HTTP integration tests require loopback listener support.
         run: ./scripts/ci-check.sh
 
       - name: Run release build

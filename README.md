@@ -1,11 +1,11 @@
-🕸️ Multithreaded BFS Web crawler: Ultra Low Latency Rust Web Crawler
+# 🕸️ Nightcrawler - A Low Latency Multithreaded BFS Web crawler Written in Rust
 
-[![CI](https://github.com/danieljake/bfs-webcrawer-multithreaded/actions/workflows/ci.yml/badge.svg)](https://github.com/danieljake/bfs-webcrawer-multithreaded/actions/workflows/ci.yml)
+[![CI](https://github.com/danieljake/multithreaded-bfs-webcrawler/actions/workflows/ci.yml/badge.svg)](https://github.com/danieljake/bfs-webcrawer-multithreaded/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/rust-stable-%23DEA584.svg?logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Clippy](https://img.shields.io/badge/clippy-clean-green.svg)](https://rust-lang.github.io/rust-clippy/master/index.html)
 
-`bfs-webcrawer-multithreaded` is a standalone Rust re-implementation of a Java BFS web crawler, optimized for low-latency concurrent crawling with cacheline-aware synchronization.
+`Nightcrawler ` is a standalone BFS web crawler, optimized for low-latency concurrent crawling with cacheline-aware synchronization.
 
 ## Highlights
 
